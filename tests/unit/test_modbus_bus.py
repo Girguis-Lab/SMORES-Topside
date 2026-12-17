@@ -11,6 +11,7 @@ sleeping to the suite.
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from pymodbus.exceptions import ModbusIOException
@@ -25,6 +26,8 @@ SESSION_KEEPALIVE_MARGIN_SECONDS = 0.1
 """Leaves a 0.2 s window in which an instrument counts as still awake."""
 
 WAKEUP_SETTLE_SECONDS = 0.01
+WAKEUP_REQUEST_TIMEOUT_SECONDS = 0.05
+REQUEST_TIMEOUT_SECONDS = 0.2
 
 DEVICE_PATH = "/dev/serial/by-id/usb-FTDI_USB-RS485_Cable-if00-port0"
 
@@ -46,6 +49,11 @@ class FakeAsyncModbusSerialClient:
     def __init__(self, port: str, **kwargs: object) -> None:
         self.port = port
         self.kwargs = kwargs
+        self.comm_params = SimpleNamespace(timeout_connect=kwargs.get("timeout"))
+        """Mirrors pymodbus's `client.comm_params.timeout_connect`, the
+        response timeout it applies to every request."""
+        self.request_timeouts: list[tuple[int, int, object]] = []
+        """(device_id, address, timeout_connect in force) per request."""
         self.connected = False
         self.closed = False
         self.registers: dict[tuple[int, int], list[int]] = {}
@@ -72,6 +80,7 @@ class FakeAsyncModbusSerialClient:
     async def read_holding_registers(
         self, address: int, *, count: int = 1, device_id: int = 1, **kwargs: object
     ) -> _FakeResponse:
+        self.request_timeouts.append((device_id, address, self.comm_params.timeout_connect))
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
@@ -116,10 +125,11 @@ def _make_bus() -> ModbusBus:
         parity="E",
         stopbits=1,
         bytesize=8,
-        request_timeout_seconds=0.2,
+        request_timeout_seconds=REQUEST_TIMEOUT_SECONDS,
         session_timeout_seconds=SESSION_TIMEOUT_SECONDS,
         wakeup_settle_seconds=WAKEUP_SETTLE_SECONDS,
         session_keepalive_margin_seconds=SESSION_KEEPALIVE_MARGIN_SECONDS,
+        wakeup_request_timeout_seconds=WAKEUP_REQUEST_TIMEOUT_SECONDS,
     )
 
 
@@ -349,3 +359,77 @@ async def test_a_cancelled_read_stays_cancelled(
 
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_wake_up_uses_the_short_wake_up_timeout(
+    fake_client: list[FakeAsyncModbusSerialClient],
+) -> None:
+    """An unanswered wake-up is expected (vendor doc), so it must hold the
+    port for `wakeup_request_timeout_seconds`, not a full request timeout."""
+    bus, client = await _connected_bus(fake_client)
+
+    await bus.read_holding_registers(100, 1, slave=5)
+
+    assert client.request_timeouts == [
+        (5, DEVICE_ID_REGISTER, WAKEUP_REQUEST_TIMEOUT_SECONDS),
+        (5, 100, REQUEST_TIMEOUT_SECONDS),
+    ]
+
+
+async def test_probe_timeout_is_applied_to_the_client_and_then_restored(
+    fake_client: list[FakeAsyncModbusSerialClient],
+) -> None:
+    bus, client = await _connected_bus(fake_client)
+    client.timeout_device_ids.add(1)
+
+    await bus.probe_address(1, timeout_seconds=0.07)
+
+    assert client.request_timeouts == [(1, DEVICE_ID_REGISTER, 0.07)]
+    assert client.comm_params.timeout_connect == REQUEST_TIMEOUT_SECONDS
+
+
+async def test_sensor_session_wakes_the_sensor_before_yielding(
+    fake_client: list[FakeAsyncModbusSerialClient],
+) -> None:
+    bus, client = await _connected_bus(fake_client)
+
+    async with bus.sensor_session(5):
+        assert client.calls == [(DEVICE_ID_REGISTER, 1, 5)]
+        await bus.read_holding_registers(100, 1, slave=5)
+
+    assert client.calls == [(DEVICE_ID_REGISTER, 1, 5), (100, 1, 5)]
+
+
+async def test_sensor_sessions_keep_each_sensors_reads_together(
+    fake_client: list[FakeAsyncModbusSerialClient],
+) -> None:
+    """The field bug: with request-level locking only, concurrent multi-read
+    sensors took turns per request, so none finished within its deadline.
+    Within a session, one sensor's wake-up and reads run back to back."""
+    bus, client = await _connected_bus(fake_client)
+    client.delay_seconds = 0.005
+
+    async def read_sensor(slave: int) -> None:
+        async with bus.sensor_session(slave):
+            for register in (100, 200, 300):
+                await bus.read_holding_registers(register, 1, slave=slave)
+
+    await asyncio.gather(read_sensor(5), read_sensor(6), read_sensor(7))
+
+    slaves_in_order = [device_id for _address, _count, device_id in client.calls]
+    assert slaves_in_order == [5] * 4 + [6] * 4 + [7] * 4
+
+
+async def test_sensor_session_is_released_when_the_block_raises(
+    fake_client: list[FakeAsyncModbusSerialClient],
+) -> None:
+    bus, client = await _connected_bus(fake_client)
+    client.timeout_keys.add((5, 100))
+
+    with pytest.raises(SensorTimeoutError):
+        async with bus.sensor_session(5):
+            await bus.read_holding_registers(100, 1, slave=5)
+
+    async with asyncio.timeout(1.0):
+        async with bus.sensor_session(6):
+            pass

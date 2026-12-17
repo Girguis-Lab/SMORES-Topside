@@ -21,8 +21,19 @@ Two Blue-RDO-specific behaviours live here rather than in
   address's session has lapsed, sends one throwaway Device Id read as the
   vendor doc's "any Modbus command" wake-up, waits
   `WAKEUP_SETTLE_SECONDS`, then sends the real request exactly once. The
-  wake delay is awaited *outside* the bus lock, so unrelated addresses keep
-  using the port while an instrument wakes.
+  wake-up uses the short `WAKEUP_REQUEST_TIMEOUT_SECONDS` rather than the
+  full request timeout, because the doc says a sleeping instrument may not
+  answer it at all, and an unanswered wake-up must not tie up the port.
+
+**Sensor sessions.** `sensor_session(slave)` gives one sensor the bus for a
+whole multi-register read: wake-up, settle, then every read back to back. The
+plain request lock alone hands the port to waiters in arrival order, so with
+nine sensors read concurrently each sensor's 4 reads were spread across a
+queue of ~36 requests (~0.8 s each), overrunning both the sensor's read
+deadline and its 5 s awake window. Requests made outside a session (scan
+probes, single-register reads) still only take the request lock, so they may
+interleave between a session's reads; every response still reaches the
+caller that sent the request.
 
 `tests/unit/test_modbus_bus.py` monkeypatches the module-scope
 `AsyncModbusSerialClient` name below with a fake client, so those tests
@@ -31,6 +42,8 @@ never open a real serial port.
 
 import asyncio
 import logging
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Final
 
 from pymodbus.client import AsyncModbusSerialClient
@@ -43,6 +56,7 @@ from hardware.rdo_blue_constants import (
     DEVICE_ID_REGISTER_COUNT,
     END_OF_SESSION_TIMEOUT_SECONDS,
     SESSION_KEEPALIVE_MARGIN_SECONDS,
+    WAKEUP_REQUEST_TIMEOUT_SECONDS,
     WAKEUP_SETTLE_SECONDS,
 )
 
@@ -74,6 +88,7 @@ class ModbusBus:
         session_timeout_seconds: float = END_OF_SESSION_TIMEOUT_SECONDS,
         wakeup_settle_seconds: float = WAKEUP_SETTLE_SECONDS,
         session_keepalive_margin_seconds: float = SESSION_KEEPALIVE_MARGIN_SECONDS,
+        wakeup_request_timeout_seconds: float = WAKEUP_REQUEST_TIMEOUT_SECONDS,
     ) -> None:
         """Construct the bus wrapper. Does not open the serial port yet —
         call `connect()` before issuing any requests.
@@ -92,8 +107,10 @@ class ModbusBus:
                 before the real request.
             session_keepalive_margin_seconds: safety margin subtracted from
                 `session_timeout_seconds` when deciding whether an instrument
-                is still awake, rather than racing the exact boundary. Tests
-                shorten all three of these to keep the suite fast.
+                is still awake, rather than racing the exact boundary.
+            wakeup_request_timeout_seconds: how long to wait for an answer
+                to the wake-up command itself. Tests shorten these last four
+                to keep the suite fast.
         """
         self._device_path = device_path
         self._baudrate = baudrate
@@ -104,9 +121,13 @@ class ModbusBus:
         self._session_timeout_seconds = session_timeout_seconds
         self._wakeup_settle_seconds = wakeup_settle_seconds
         self._session_keepalive_margin_seconds = session_keepalive_margin_seconds
+        self._wakeup_request_timeout_seconds = wakeup_request_timeout_seconds
 
         self._client: AsyncModbusSerialClient | None = None
         self._lock = asyncio.Lock()
+        """Request lock: one request on the wire at a time (half-duplex)."""
+        self._session_lock = asyncio.Lock()
+        """Sensor-session lock: one sensor's multi-read session at a time."""
         self._wakeup_locks: dict[int, asyncio.Lock] = {}
         self._last_answered: dict[int, float] = {}
 
@@ -208,23 +229,44 @@ class ModbusBus:
             address, count, slave, self._request_timeout_seconds
         )
 
+    @asynccontextmanager
+    async def sensor_session(self, slave: int) -> AsyncGenerator[None]:
+        """Hold this bus for one sensor's multi-register read.
+
+        Waits for any other sensor's session on this bus to finish, then
+        wakes `slave` (and waits out its settle time) if its session lapsed,
+        then yields. Reads made inside the block run back to back, within the
+        instrument's awake window, instead of queueing behind every other
+        sensor's reads. Callers should start any per-sensor read deadline
+        *inside* the block, so time spent waiting for the bus doesn't count
+        against it.
+
+        Sessions on one bus never overlap. Requests made outside a session
+        (scan probes, single-register reads) may still interleave with a
+        session's requests at the request level.
+        """
+        async with self._session_lock:
+            await self._ensure_awake(slave)
+            yield
+
     async def wake_address(self, address: int) -> None:
         """Send one throwaway wake-up command to `address` and return as
-        soon as it is answered or times out, *without* waiting the
-        instrument's settle time.
+        soon as it is answered or `wakeup_request_timeout_seconds` passes,
+        *without* waiting the instrument's settle time.
 
         `_ensure_awake` pairs this with the `wakeup_settle_seconds` sleep;
         it is public so a caller can manage that settle itself. A wake-up
-        going unanswered is normal
-        and not an error — the vendor doc's whole point is that the
-        instrument may not answer until it has woken up.
+        going unanswered is normal and not an error: the vendor doc says the
+        instrument may not answer until it has woken up. That is why the
+        wake-up gets its own short timeout rather than the full request
+        timeout.
         """
         try:
             await self._request_registers(
                 DEVICE_ID_REGISTER,
                 DEVICE_ID_REGISTER_COUNT,
                 address,
-                self._request_timeout_seconds,
+                self._wakeup_request_timeout_seconds,
             )
         except (SensorTimeoutError, SensorReadError):
             logger.debug(
@@ -308,6 +350,15 @@ class ModbusBus:
             )
 
         async with self._lock:
+            # pymodbus has no per-call timeout: it waits `comm_params.timeout_connect`
+            # (set from the constructor's `timeout=`) for every response. Swap in
+            # this request's timeout while holding the bus lock, so a short wake-up
+            # or scan-probe timeout is honoured by pymodbus itself rather than only
+            # by the hang guard below. Restored afterwards so connect/reconnect keep
+            # the configured value.
+            comm_params = client.comm_params
+            configured_timeout = comm_params.timeout_connect
+            comm_params.timeout_connect = timeout_seconds
             try:
                 response = await asyncio.wait_for(
                     client.read_holding_registers(address, count=count, device_id=slave),
@@ -338,6 +389,8 @@ class ModbusBus:
                     f"{self._device_path} address {slave}: Modbus error reading "
                     f"{count} register(s) at {address}: {exc}"
                 ) from exc
+            finally:
+                comm_params.timeout_connect = configured_timeout
 
             if response.isError():
                 raise SensorReadError(
@@ -379,7 +432,9 @@ class ModbusBus:
 
         The per-address lock means concurrent readers of the same instrument
         wake it once between them; the settle sleep is deliberately held
-        outside the *bus* lock so other addresses keep using the port.
+        outside the *request* lock so requests outside a sensor session (e.g.
+        scan probes) keep using the port. Inside `sensor_session` the session
+        lock is still held, so no other sensor's session runs meanwhile.
         """
         if self._is_awake(slave):
             return

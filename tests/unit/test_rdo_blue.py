@@ -10,7 +10,10 @@ register map built from `hardware.rdo_blue_constants`'s register map so
 register-decoding bugs (wrong offset, wrong word order) show up directly.
 """
 
+import asyncio
 import struct
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -48,10 +51,26 @@ class FakeModbusBus:
         self.registers: dict[int, int] = {}
         self.calls: list[tuple[int, int, int]] = []
         self.timeout_addresses: set[int] = set()
+        self.sessions: list[int] = []
+        self.in_session = False
+        self.session_entry_delay_seconds = 0.0
+        """Simulates waiting for other sensors' sessions (and the wake-up)."""
+        self.read_delay_seconds = 0.0
 
     @property
     def converter_id(self) -> str:
         return self._converter_id
+
+    @asynccontextmanager
+    async def sensor_session(self, slave: int) -> AsyncGenerator[None]:
+        if self.session_entry_delay_seconds:
+            await asyncio.sleep(self.session_entry_delay_seconds)
+        self.sessions.append(slave)
+        self.in_session = True
+        try:
+            yield
+        finally:
+            self.in_session = False
 
     def set_uint16(self, address: int, value: int) -> None:
         self.registers[address] = value & 0xFFFF
@@ -73,6 +92,8 @@ class FakeModbusBus:
 
     async def read_holding_registers(self, address: int, count: int, slave: int) -> list[int]:
         self.calls.append((address, count, slave))
+        if self.read_delay_seconds:
+            await asyncio.sleep(self.read_delay_seconds)
         if address in self.timeout_addresses:
             raise SensorTimeoutError(f"simulated timeout at {address}")
         return [self.registers.get(address + i, 0) for i in range(count)]
@@ -198,5 +219,44 @@ async def test_read_all_raises_when_every_parameter_read_times_out(
             DO_PARTIAL_PRESSURE_TORR_PARAMETER_REGISTER,
         }
     )
+    with pytest.raises(SensorTimeoutError):
+        await sensor.read_all()
+
+
+async def test_read_all_reads_every_parameter_inside_one_bus_session(
+    sensor: BlueRDOSensor, bus: FakeModbusBus
+) -> None:
+    observed: list[bool] = []
+    original = bus.read_holding_registers
+
+    async def recording_read(address: int, count: int, slave: int) -> list[int]:
+        observed.append(bus.in_session)
+        return await original(address, count, slave)
+
+    bus.read_holding_registers = recording_read  # type: ignore[method-assign]
+
+    await sensor.read_all()
+
+    assert bus.sessions == [1]
+    assert observed == [True] * 4
+
+
+async def test_read_all_deadline_excludes_waiting_for_the_bus_session(
+    sensor: BlueRDOSensor, bus: FakeModbusBus
+) -> None:
+    """The field bug: every sensor's deadline ran while it queued behind the
+    other sensors on its bus, so all of them timed out together."""
+    bus.session_entry_delay_seconds = READ_TIMEOUT_SECONDS * 1.5
+
+    reading = await sensor.read_all()
+
+    assert reading.temperature_c == pytest.approx(20.5)
+
+
+async def test_read_all_deadline_covers_the_parameter_reads(
+    sensor: BlueRDOSensor, bus: FakeModbusBus
+) -> None:
+    bus.read_delay_seconds = READ_TIMEOUT_SECONDS / 2
+
     with pytest.raises(SensorTimeoutError):
         await sensor.read_all()

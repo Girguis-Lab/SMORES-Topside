@@ -1,7 +1,8 @@
 """Real, Modbus-backed implementation of `BlueRDOInterface`.
 
 Register decoding only — every byte of transport concern (the bus lock, the
-per-request timeout, retries, instrument wake-up) belongs to `ModbusBus`.
+per-request timeout, retries, instrument wake-up, sensor sessions) belongs to
+`ModbusBus`; `read_all()` only asks for a session around its reads.
 All addresses and offsets come from `hardware.rdo_blue_constants`, so a
 vendor-doc correction is a one-line patch there rather than a change here.
 """
@@ -181,15 +182,22 @@ class BlueRDOSensor(BlueRDOInterface):
         return worst_code, "; ".join(messages) if messages else "OK"
 
     async def read_all(self) -> SensorReading:
-        try:
-            return await asyncio.wait_for(
-                self._read_all_unbounded(), timeout=self._read_timeout_seconds
-            )
-        except TimeoutError as exc:
-            raise SensorTimeoutError(
-                f"sensor {self._address} on {self.converter_id}: full read exceeded "
-                f"{self._read_timeout_seconds:.2f}s"
-            ) from exc
+        # The session gives this sensor the bus for all of its reads, so they
+        # run back to back inside its awake window instead of taking turns with
+        # every other sensor's reads. The deadline starts only once the session
+        # is held and the instrument has been woken: waiting for other sensors
+        # (and the fixed wake-up/settle, bounded by the bus) doesn't count
+        # against `read_timeout_seconds`, which covers only this sensor's reads.
+        async with self._bus.sensor_session(self._address):
+            try:
+                return await asyncio.wait_for(
+                    self._read_all_unbounded(), timeout=self._read_timeout_seconds
+                )
+            except TimeoutError as exc:
+                raise SensorTimeoutError(
+                    f"sensor {self._address} on {self.converter_id}: parameter reads "
+                    f"exceeded {self._read_timeout_seconds:.2f}s"
+                ) from exc
 
     # --- internals ----------------------------------------------------------
 

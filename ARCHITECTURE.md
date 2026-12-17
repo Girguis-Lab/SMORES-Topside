@@ -187,7 +187,7 @@ back up with the new config).
 | `modbus_stopbits`                 | `int`                   | `1`                  | ″                                                                      |
 | `modbus_bytesize`                 | `int`                   | `8`                  | ″                                                                      |
 | `modbus_request_timeout_seconds`  | `float`                 | `1.0`                | Per-Modbus-request (single register read) timeout — "serial timeout" |
-| `sensor_read_timeout_seconds`     | `float`                 | `3.0`                | Timeout for one sensor's full multi-register read (`read_all()`) — "sensor timeout" |
+| `sensor_read_timeout_seconds`     | `float`                 | `3.0`                | Timeout for one sensor's four parameter reads in `read_all()` — "sensor timeout". Starts once the sensor holds its bus session and is awake, so queueing behind other sensors and the wake-up don't count (§4) |
 | `scan_probe_timeout_seconds`      | `float`                 | `1.0`                | Timeout probing the modbuss address space of one RS485-to-usb serial converter.                    |
 | `scan_min_address`                | `int`                   | `1`                  | Lowest Modbus address a scan probes (inclusive)                        |
 | `scan_max_address`                | `int`                   | `247`                | Highest Modbus address a scan probes (inclusive). Defaults to the whole legal RTU space; every *absent* address in the range costs two full `scan_probe_timeout_seconds` plus a wake-up settle (§4), so narrowing this to the highest address actually installed is the main lever on scan time |
@@ -260,6 +260,17 @@ Example `config.json`:
   gets the correct response for the request it made, because the lock
   scope is exactly one request/response pair and callers await their own
   awaitable.
+- **Sensor sessions:** on top of the request lock, each `ModbusBus` has a
+  session lock. `BlueRDOSensor.read_all()` holds it (via
+  `ModbusBus.sensor_session(address)`) for its wake-up, settle and four
+  parameter reads, so one sensor's reads run back to back and stay inside
+  its 5 s awake window. Without it, a whole-array poll gave the port to
+  waiters in arrival order: each sensor's four reads (~0.8 s each on real
+  instruments) were spread across the queue of every sensor's reads on that
+  bus, and every sensor overran its deadline. Sampler and API polls
+  therefore interleave per *sensor* rather than per request. Requests
+  outside a session (scan probes, single-register reads) take only the
+  request lock and may still interleave between a session's reads.
 - **Instrument wake-up (per address, not per port):** the Blue RDO idles
   into a low-power state after `END_OF_SESSION_TIMEOUT_SECONDS` (5 s,
   vendor doc) without traffic, and answers only after "a carriage return
@@ -270,17 +281,27 @@ Example `config.json`:
   the wake-up, waits `WAKEUP_SETTLE_SECONDS`, then issues the real request
   exactly once. This is not a retry (`AGENTS.md`: "Do not retry reads") —
   pymodbus is constructed with `retries=0`, so a non-answering instrument
-  still costs exactly one request timeout. The wake-up command is sent
-  under the bus lock; the settle sleep deliberately is **not**, so other
-  addresses keep using the port while one instrument wakes, and a
-  27-sensor poll costs one shared ~1 s settle rather than 27 serial ones.
+  still costs exactly one request timeout. Because the doc expects a
+  sleeping instrument to ignore its wake-up, the wake-up uses its own short
+  `WAKEUP_REQUEST_TIMEOUT_SECONDS` (0.3 s, assumed) rather than
+  `modbus_request_timeout_seconds`. pymodbus has no per-call timeout, so
+  `ModbusBus` sets the client's response timeout for each request while
+  holding the request lock and restores it afterwards; scan probes get
+  `scan_probe_timeout_seconds` the same way. The wake-up command is sent
+  under the request lock; the settle sleep is not, so requests outside a
+  session keep using the port, but it *is* inside the sensor session, so a
+  whole-array poll costs one ~1 s settle per sensor, serially per bus.
   A per-address lock means concurrent readers of the same instrument wake
-  it once between them. Note the timeout interaction: with the defaults an
-  idle-but-healthy sensor's `read_all()` costs ~1.2 s of its 3 s
-  `sensor_read_timeout_seconds` budget (settle plus four reads), while an
-  absent one exhausts the whole budget (wake timeout + settle + first read
-  timeout) and is reported unreachable by `read_all()`'s own timeout rather
-  than by four consecutive per-request ones.
+  it once between them.
+- **Timeout budget:** `read_all()` starts its `sensor_read_timeout_seconds`
+  deadline only after it holds the sensor session and the instrument has
+  been woken, so the deadline covers just the four parameter reads, not
+  waiting for other sensors. On real instruments each parameter read takes
+  ~0.8 s to answer, so a healthy sensor needs ~3.2 s of that budget and
+  ~4.3 s in total including wake-up and settle. A bus of N sensors
+  therefore takes roughly N x 4.3 s per poll (buses run concurrently), and
+  `poll_timeout_seconds` must exceed that for `GET /api/sensors/current`
+  to succeed.
 - **Scan mutual exclusion:** `hardware/manager.py` keeps the in-progress
   `asyncio.Task` for `scan_all_buses()`, plus the address range it is
   probing. A scan request arriving while one is already running does not

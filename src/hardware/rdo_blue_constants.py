@@ -148,6 +148,17 @@ real request is still sent exactly once); it is the documented way to reach
 an idle instrument, and without it every read at a sampling interval longer
 than `END_OF_SESSION_TIMEOUT_SECONDS` would fail."""
 
+WAKEUP_REQUEST_TIMEOUT_SECONDS: Final[float] = 0.3
+"""ASSUMED (not a documented value): how long to wait for an answer to the
+wake-up command before giving up on it. The doc says a sleeping instrument may
+not answer its wake-up at all, so this is deliberately much shorter than
+`config.modbus_request_timeout_seconds`: an unanswered wake-up holds the bus
+for this long instead of a full request timeout. Field logs show an awake
+instrument answering the 1-register Device Id read in ~30-45 ms at 19200 baud.
+Keep this below `WAKEUP_SETTLE_SECONDS`, so a reply that arrives late lands in
+the settle gap (where pymodbus discards it, with no request pending) rather
+than during the next real read."""
+
 
 def data_quality_text(code: int) -> str:
     """Human-readable text for a Data Quality ID, falling back to a generic
