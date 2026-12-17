@@ -99,7 +99,9 @@ _WORD_ORDER: Final[Literal["big", "little"]] = (
 """Word order handed to pymodbus's decoder for every multi-register value."""
 
 
-def _decode(registers: Sequence[int], data_type: ModbusClientMixin.DATATYPE) -> int | float:
+def _decode(
+    registers: Sequence[int], data_type: ModbusClientMixin.DATATYPE
+) -> int | float:
     """Decode the leading registers of `registers` as one `data_type` value
     via pymodbus's `convert_from_registers` (the successor to the removed
     `pymodbus.payload.BinaryPayloadDecoder.fromRegisters`). Only the first
@@ -107,7 +109,9 @@ def _decode(registers: Sequence[int], data_type: ModbusClientMixin.DATATYPE) -> 
     block."""
     width = data_type.value[1]
     words = [register & 0xFFFF for register in registers[:width]]
-    value = ModbusClientMixin.convert_from_registers(words, data_type, word_order=_WORD_ORDER)
+    value = ModbusClientMixin.convert_from_registers(
+        words, data_type, word_order=_WORD_ORDER
+    )
     assert isinstance(value, int | float)
     return value
 
@@ -124,7 +128,9 @@ class BlueRDOSensor(BlueRDOInterface):
     """One physical Blue RDO sensor, reached via a `ModbusBus` at a fixed
     Modbus unit address."""
 
-    def __init__(self, bus: ModbusBus, address: int, read_timeout_seconds: float) -> None:
+    def __init__(
+        self, bus: ModbusBus, address: int, read_timeout_seconds: float
+    ) -> None:
         """
         Args:
             bus: the `ModbusBus` this sensor is wired to.
@@ -151,20 +157,28 @@ class BlueRDOSensor(BlueRDOInterface):
         return registers[0]
 
     async def read_serial_num(self) -> int:
-        registers = await self._read(SERIAL_NUMBER_REGISTER, SERIAL_NUMBER_REGISTER_COUNT)
+        registers = await self._read(
+            SERIAL_NUMBER_REGISTER, SERIAL_NUMBER_REGISTER_COUNT
+        )
         return _registers_to_uint32(registers)
 
     async def read_temperature_c(self) -> float:
         return await self._read_parameter_value(TEMPERATURE_PARAMETER_REGISTER, 1)
 
     async def read_dissolved_o2_percent(self) -> float:
-        return await self._read_parameter_value(DO_PERCENT_SATURATION_PARAMETER_REGISTER, 21)
+        return await self._read_parameter_value(
+            DO_PERCENT_SATURATION_PARAMETER_REGISTER, 21
+        )
 
     async def read_dissolved_o2_mg_l(self) -> float:
-        return await self._read_parameter_value(DO_CONCENTRATION_MG_L_PARAMETER_REGISTER, 20)
+        return await self._read_parameter_value(
+            DO_CONCENTRATION_MG_L_PARAMETER_REGISTER, 20
+        )
 
     async def read_partial_pressure_torr(self) -> float:
-        return await self._read_parameter_value(DO_PARTIAL_PRESSURE_TORR_PARAMETER_REGISTER, 30)
+        return await self._read_parameter_value(
+            DO_PARTIAL_PRESSURE_TORR_PARAMETER_REGISTER, 30
+        )
 
     async def read_status(self) -> tuple[int, str]:
         worst_code = DATA_QUALITY_OK
@@ -214,7 +228,9 @@ class BlueRDOSensor(BlueRDOInterface):
         for field, register, parameter_id in _PARAMETERS:
             label = _label(parameter_id)
             try:
-                value, quality = await self._read_parameter_block(register, parameter_id)
+                value, quality = await self._read_parameter_block(
+                    register, parameter_id
+                )
             except SensorTimeoutError as exc:
                 timed_out += 1
                 values[field] = UNREADABLE_VALUE
@@ -226,11 +242,12 @@ class BlueRDOSensor(BlueRDOInterface):
                     label,
                     exc,
                 )
-                if _severity_rank(PARAMETER_TIMEOUT_STATUS_CODE) > _severity_rank(worst_code):
+                if _severity_rank(PARAMETER_TIMEOUT_STATUS_CODE) > _severity_rank(
+                    worst_code
+                ):
                     worst_code = PARAMETER_TIMEOUT_STATUS_CODE
                 continue
             except SensorReadError as exc:
-                values[field] = UNREADABLE_VALUE
                 # The bus's message names the port, address and register; that
                 # detail goes to the log, while status_text (a DB column and CSV
                 # field) stays short.
@@ -242,14 +259,18 @@ class BlueRDOSensor(BlueRDOInterface):
                     label,
                     exc,
                 )
-                if _severity_rank(SENSOR_READ_ERROR_STATUS_CODE) > _severity_rank(worst_code):
+                if _severity_rank(SENSOR_READ_ERROR_STATUS_CODE) > _severity_rank(
+                    worst_code
+                ):
                     worst_code = SENSOR_READ_ERROR_STATUS_CODE
                 continue
 
             if quality == DATA_QUALITY_OK:
                 values[field] = value
             else:
-                values[field] = UNREADABLE_VALUE
+                # always save the value even if the data code is off.
+                values[field] = value
+                # add messages to the csv with the data quality error
                 messages.append(f"{label}: {data_quality_text(quality)}")
                 if _severity_rank(quality) > _severity_rank(worst_code):
                     worst_code = quality
@@ -288,12 +309,17 @@ class BlueRDOSensor(BlueRDOInterface):
         """
         registers = await self._read(register, PARAMETER_READ_REGISTER_COUNT)
         self._check_units(register, registers[PARAMETER_UNITS_ID_OFFSET], parameter_id)
-        return _registers_to_float32(registers), registers[PARAMETER_DATA_QUALITY_OFFSET]
+        return (
+            _registers_to_float32(registers),
+            registers[PARAMETER_DATA_QUALITY_OFFSET],
+        )
 
     async def _read_parameter_value(self, register: int, parameter_id: int) -> float:
         value, quality = await self._read_parameter_block(register, parameter_id)
         if quality != DATA_QUALITY_OK:
-            raise SensorReadError(f"{_label(parameter_id)}: {data_quality_text(quality)}")
+            raise SensorReadError(
+                f"{_label(parameter_id)}: {data_quality_text(quality)}"
+            )
         return value
 
     def _check_units(self, register: int, units_id: int, parameter_id: int) -> None:
