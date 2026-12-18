@@ -21,6 +21,12 @@ src/                             Python package (root), imported as top-level mo
                                   and db.database.insert_reading() on wall-clock-aligned ticks of
                                   config.sample_interval_seconds
 
+  power_cycle.py                 Optional Witty Pi duty cycle (§11): one sample per wake, then
+                                  stores the next wake-up and a shutdown time on the Witty Pi.
+                                  Replaces sampler.run_forever when config.power_cycle_enabled.
+                                  WittyPiInterface (abstract) / WittyPiShell (real, bash +
+                                  the Witty Pi's utilities.sh) / plan_times()
+
   config/
     __init__.py
     schema.py                    Pydantic Config model + nested models (§3), defaults
@@ -102,6 +108,7 @@ tests/
                                   sensors, test config
   mocks/
     __init__.py
+    mock_wittypi.py              MockWittyPi(WittyPiInterface): records calls, can fail on demand
     mock_rdo_blue.py             MockBlueRDOSensor(BlueRDOInterface): returns
                                   configurable canned values, can simulate timeouts/
                                   errors per address for negative-path tests
@@ -114,11 +121,14 @@ tests/
     test_manager.py
     test_database.py
     test_retention.py
+    test_sampler.py
+    test_power_cycle.py
   integration/
     __init__.py
     test_api_sensors_current.py
     test_api_data_endpoints.py
     test_sampler_to_db.py
+    test_power_cycle_flow.py
     test_main_lifecycle.py
 
 ARCHITECTURE.md                  (this file)
@@ -183,6 +193,10 @@ back up with the new config).
 | `sensor_mapping`                  | `dict[str, list[int]]`  | `{}`                 | converter device path → list of Modbus addresses present on it. Populated by startup scan or `GET /api/scan`; used directly (no scan) when `scan_on_startup` is false |
 | `scan_on_startup`                 | `bool`                  | `true`               | If false, trust `sensor_mapping` as-is and skip the startup bus scan   |
 | `sample_interval_seconds`         | `float`                 | `600.0`              | Interval between DB-writing polls; samples fall on wall-clock multiples of it in UTC (600 → :00, :10, :20 … past the hour), see `sampler.py` |
+| `power_cycle_enabled`             | `bool`                  | `false`              | Duty-cycle the Pi with a Witty Pi (§11). Off: `sampler.run_forever` samples in a loop and the Pi stays powered. On: requires `sample_interval_seconds` to be a multiple of 60 and at least `power_cycle_min_awake_seconds` + 300 (`constants.POWER_CYCLE_OVERHEAD_SECONDS`) |
+| `power_cycle_min_awake_seconds`   | `float`                 | `180.0`              | Least time the process stays up before it schedules the shutdown — the window to reach the Pi (Tailscale, API) or create the `PAUSE` file |
+| `power_cycle_keyboard_guard`      | `bool`                  | `true`               | Never schedule a shutdown while a keyboard is plugged in (`/dev/input/by-id/*-kbd`) — recovery from a shutdown/boot loop |
+| `wittypi_dir`                     | `str`                   | `"/home/pi/wittypi"` | Folder holding the Witty Pi software's `utilities.sh` |
 | `modbus_baudrate`                 | `int`                   | `19200`              | Serial params match RDO Blue factory defaults (per vendor doc)        |
 | `modbus_parity`                   | `"N"\|"E"\|"O"`         | `"E"`                | ″                                                                      |
 | `modbus_stopbits`                 | `int`                   | `1`                  | ″                                                                      |
@@ -505,7 +519,8 @@ scans).
 6. Build and start the aiohttp `AppRunner`/`TCPSite`.
 7. Start three `asyncio.Task`s: the sensor bring-up (`manager.start()`,
    then either `scan_all_buses()` + persist, or `save_sensor_mapping()`
-   from config), `sampler.run_forever`, and `db.retention.run_forever`.
+   from config), `sampler.run_forever` (or, when `power_cycle_enabled`,
+   `power_cycle.run_once`, §11), and `db.retention.run_forever`.
 8. Await the shutdown event; then restore default signal disposition,
    cancel the three tasks, and `cleanup()`/`aclose()` the runner, manager
    (closing each `ModbusBus`'s serial connection), and database, in that
@@ -585,6 +600,13 @@ interval is the intent, not a fixed total count.
   `sensor_factory`, covering the scan/mapping logic and the
   exception-to-`-9999` translations the API-level integration tests don't
   reach.
+- `tests/unit/test_power_cycle.py` runs the real `WittyPiShell` against a
+  fake `utilities.sh` in a temp directory (argument order, `cur_dir`,
+  non-zero exit, timeout, directory names treated as data), and checks the
+  `plan_times()` arithmetic. `tests/integration/test_power_cycle_flow.py`
+  drives `power_cycle.run_once` with mocked sensors, a real DB and a
+  `MockWittyPi`: one sample per wake, wake stored before shutdown, `PAUSE`/
+  keyboard holds, failure handling.
 - `tests/integration/test_main_lifecycle.py` runs `main.run()` itself —
   real config file, real SQLite DB, real aiohttp listener on a real TCP
   port, real SIGTERM — patching `hardware.manager`'s `ModbusBus` (a
@@ -609,9 +631,44 @@ unit are here.
 | `Environment=SMORES_DATA_DIR=` | `/home/pi/SMORES_Data` | The same path `config.loader.get_data_dir()` would derive from `~`, stated explicitly so the service's data location does not depend on the resolved home directory. `main.py` creates it if absent, so no `StateDirectory=`/`ExecStartPre=mkdir` is needed. |
 | `Environment=PYTHONUNBUFFERED=1` | | Without it, stdout to a pipe (journald) is block-buffered and log lines arrive in 8 KiB batches — useless for watching a scan progress with `journalctl -f`. |
 | `ExecStart=` | `<venv>/bin/python .../src/main.py` | The pipenv virtualenv interpreter directly, not `pipenv run`: no wrapper process between systemd and the signal handlers in §8. The venv directory name is a sha256 digest of the absolute `Pipfile` path, so it is stable across `pipenv install` re-runs but not across moving the repo (README documents re-pointing it via `pipenv --venv`). |
+| `After=network-online.target wittypi.service` | | Orders this service after the Witty Pi daemon when one is installed (§11); ordering against a unit that doesn't exist is harmless. |
 | `Restart=always` | | **Not** `on-failure`: `PUT /api/config` persists the config and then exits through the normal §8 SIGTERM path, i.e. exit code 0. `on-failure` would leave the service dead after every config change. Restart-looping on a hardware fault is not a risk because §8 deliberately does not exit when sensor startup fails. |
 | `StartLimitIntervalSec=0` | | Disables the default 5-starts-per-10s limit, which `PUT /api/config` (a legitimate, operator-driven restart) could otherwise trip, latching the unit into `failed`. |
 | `KillSignal=SIGTERM`, `TimeoutStopSec=30` | | SIGTERM is what §8's handler waits on; 30 s is well beyond what teardown (cancel tasks, close serial ports, close the DB) needs. §8 removes the handlers once teardown begins, so systemd's follow-up `SIGKILL` — or an impatient operator's second `systemctl stop` — is not swallowed. |
 | `SyslogIdentifier=smores-topside` | | Makes `journalctl -t smores-topside` work alongside `-u`. |
 | `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | | Lets `api_port` be a privileged port (< 1024, i.e. 80) while the process still runs as `pi`. systemd retains the capability across the switch to `pi` (it adds keep-caps to `SecureBits=` for ambient capabilities), and `NoNewPrivileges=` does not block it, since the capability is present at exec rather than gained through it. The bounding set is narrowed to the same single capability, so binding low ports is the only privilege the process can hold — nothing else about it is root-equivalent. Without these, a config asking for port 80 fails the `site.start()` bind in §8 with `PermissionError`, which `Restart=always` turns into a restart loop (README documents the recovery). |
 | `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full`, `RestrictSUIDSGID` | | Cheap hardening that doesn't interfere with the workload. Deliberately **absent**: `PrivateDevices=`/`DeviceAllow=` (the service's entire job is opening USB serial adapters) and `ProtectHome=` (both the code and the data directory are under `/home/pi`). `ProtectSystem=strict` is not used either, since it would make `/run` read-only and put the journald socket at risk. |
+
+## 11. Power cycling with a Witty Pi (`power_cycle.py`)
+
+Off by default (`power_cycle_enabled`). When on, `main.py` runs
+`power_cycle.run_once` in place of `sampler.run_forever`, and each wake goes:
+
+1. await the sensor bring-up task, then `sampler.sample_once` once (a failed
+   sample is logged and never blocks the cycle);
+2. stay up until `power_cycle_min_awake_seconds` have passed since start;
+3. **hold** while `<data_dir>/PAUSE` exists or a keyboard is plugged in
+   (`power_cycle_keyboard_guard`), polling every 5 s — clearing either resumes
+   the cycle with no reboot;
+4. `plan_times()`: shutdown = the whole minute 20–80 s ahead; wake = the first
+   multiple of `sample_interval_seconds` since the Unix epoch (UTC — the same
+   grid `sampler.py` uses, so 600 → :00, :10, :20 …) at least 90 s later;
+5. store the **wake-up first, then the shutdown** via the Witty Pi's own
+   `set_startup_time` / `set_shutdown_time`. The Witty Pi daemon performs the
+   halt (systemd then SIGTERMs this service, §8) and powers the Pi on at the
+   wake-up time. Nothing here runs `shutdown`.
+
+Safety properties: if either Witty Pi call fails (`PowerCycleError`, non-zero
+exit or 10 s timeout) the Pi stays on, and a wake-up is always stored before a
+shutdown, so the Pi never powers off with nothing to wake it. The calls are
+`asyncio` subprocesses (the loop is never blocked), `wittypi_dir` is passed as
+a positional argument and never interpolated into shell text, and the
+`WittyPiInterface` ABC lets tests substitute `MockWittyPi`.
+
+Operating constraints: the service user needs I2C access (member of group
+`i2c`; `pi` is by default) and read/write access to `wittypi_dir`; set
+`scan_on_startup=false` first (a scan on every wake wastes the awake window);
+and **the Witty Pi's own schedule script must be off** — it also writes the
+startup/shutdown times and would overwrite these. The `PAUSE` file only stops a
+cycle *before* the shutdown is stored; after step 5 the halt is already
+scheduled, so create it during the awake window.

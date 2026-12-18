@@ -39,6 +39,32 @@ class TestConfigSchema:
         with pytest.raises(ValidationError):
             Config(modbus_parity="X")  # type: ignore[arg-type]
 
+    def test_power_cycle_is_off_by_default(self) -> None:
+        config = Config()
+        assert config.power_cycle_enabled is False
+        assert config.power_cycle_keyboard_guard is True
+
+    def test_power_cycle_accepts_the_ten_minute_default_interval(self) -> None:
+        assert Config(power_cycle_enabled=True).sample_interval_seconds == 600.0
+
+    @pytest.mark.parametrize("interval", [90.0, 610.5, 0.05])
+    def test_power_cycle_rejects_an_interval_that_is_not_a_multiple_of_a_minute(
+        self, interval: float
+    ) -> None:
+        with pytest.raises(ValidationError, match="multiple of 60"):
+            Config(power_cycle_enabled=True, sample_interval_seconds=interval)
+
+    def test_power_cycle_rejects_an_interval_too_short_for_the_awake_time(self) -> None:
+        with pytest.raises(ValidationError, match="at least"):
+            Config(
+                power_cycle_enabled=True,
+                sample_interval_seconds=300.0,
+                power_cycle_min_awake_seconds=180.0,
+            )
+
+    def test_short_intervals_are_fine_when_power_cycling_is_off(self) -> None:
+        assert Config(sample_interval_seconds=0.05).power_cycle_enabled is False
+
     def test_log_level_is_uppercased(self) -> None:
         config = Config(log_level="debug")
         assert config.log_level == "DEBUG"

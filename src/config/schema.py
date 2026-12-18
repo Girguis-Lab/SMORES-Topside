@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from constants import MODBUS_MAX_UNIT_ADDRESS, MODBUS_MIN_UNIT_ADDRESS
+from constants import MODBUS_MAX_UNIT_ADDRESS, MODBUS_MIN_UNIT_ADDRESS, POWER_CYCLE_OVERHEAD_SECONDS
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
@@ -50,6 +50,35 @@ class Config(BaseModel):
             "multiples of this many seconds (UTC), e.g. 600 -> :00, :10, "
             ":20 ... past the hour (sampler.py)."
         ),
+    )
+
+    power_cycle_enabled: bool = Field(
+        default=False,
+        description=(
+            "Duty-cycle the Pi with a Witty Pi: sample once after each wake, "
+            "then shut down and wake at the next sample_interval_seconds "
+            "tick (power_cycle.py). Off: sample in a loop and stay powered."
+        ),
+    )
+    power_cycle_min_awake_seconds: float = Field(
+        default=180.0,
+        gt=0,
+        description=(
+            "Least time the process stays up after starting before it "
+            "schedules the shutdown: the window for Tailscale, the API and "
+            "creating the PAUSE file."
+        ),
+    )
+    power_cycle_keyboard_guard: bool = Field(
+        default=True,
+        description=(
+            "Never schedule a shutdown while a USB keyboard is plugged in "
+            "(recovery from a shutdown/boot loop)."
+        ),
+    )
+    wittypi_dir: str = Field(
+        default="/home/pi/wittypi",
+        description="Folder holding the Witty Pi software's utilities.sh.",
     )
 
     modbus_baudrate: int = Field(
@@ -164,6 +193,22 @@ class Config(BaseModel):
             raise ValueError(
                 f"scan_min_address ({self.scan_min_address}) must be <= "
                 f"scan_max_address ({self.scan_max_address})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_power_cycle(self) -> "Config":
+        if not self.power_cycle_enabled:
+            return self
+        if self.sample_interval_seconds % 60 != 0:
+            raise ValueError(
+                "sample_interval_seconds must be a multiple of 60 when power_cycle_enabled"
+            )
+        minimum = self.power_cycle_min_awake_seconds + POWER_CYCLE_OVERHEAD_SECONDS
+        if self.sample_interval_seconds < minimum:
+            raise ValueError(
+                f"sample_interval_seconds ({self.sample_interval_seconds}) must be at least "
+                f"power_cycle_min_awake_seconds + {POWER_CYCLE_OVERHEAD_SECONDS} = {minimum}"
             )
         return self
 

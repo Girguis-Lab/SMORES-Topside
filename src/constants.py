@@ -43,6 +43,11 @@ MODBUS_MAX_UNIT_ADDRESS: Final[int] = 247
 `config.scan_min_address`/`scan_max_address` and validates any sensor address
 handed to `hardware.manager.SensorManager.save_sensor_mapping`."""
 
+POWER_CYCLE_OVERHEAD_SECONDS: Final[int] = 300
+"""Time a power-cycled wake needs beyond `config.power_cycle_min_awake_seconds`:
+boot (~40 s), the shutdown lead (up to 80 s), the halt (~20 s) and the minimum
+off time (90 s). `config.sample_interval_seconds` must cover both."""
+
 
 class SensorTimeoutError(Exception):
     """A sensor read or scan probe exceeded its configured timeout.
@@ -78,4 +83,13 @@ class ConfigValidationError(Exception):
 
     Raised by `config.loader.load_config`/`save_config`, wrapping the
     underlying `json.JSONDecodeError`/pydantic `ValidationError`.
+    """
+
+
+class PowerCycleError(Exception):
+    """The Witty Pi could not be told when to shut the Pi down or wake it.
+
+    Raised by `power_cycle.WittyPiShell` when its helper script exits non-zero
+    or times out; caught by `power_cycle.run_once`, which then leaves the Pi
+    awake rather than powering it off with no wake-up scheduled.
     """
