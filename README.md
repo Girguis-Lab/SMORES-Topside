@@ -838,7 +838,7 @@ pipenv shell
 src/                    Application source (Python package, imported as top-level modules)
   main.py               Entry point: config load, subsystem lifecycle, signal handlers
   constants.py          UNREADABLE_VALUE + shared exception classes
-  sampler.py            Periodic sensor-poll-to-DB task (drift-corrected loop)
+  sampler.py            Periodic sensor-poll-to-DB task (wall-clock-aligned loop)
   config/
     schema.py           Config pydantic model (typed schema, defaults, validation)
     loader.py           load_config/save_config (atomic write via temp file + os.replace)

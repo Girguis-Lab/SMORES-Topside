@@ -117,8 +117,8 @@ class ConfigSchema(Schema):
     sensor_mapping = SensorMappingSchema.dict_field(load_default=dict, dump_default=dict)
     scan_on_startup = fields.Boolean(load_default=True, dump_default=True)
     sample_interval_seconds = fields.Float(
-        load_default=60.0,
-        dump_default=60.0,
+        load_default=600.0,
+        dump_default=600.0,
         validate=validate.Range(min=0, min_inclusive=False),
     )
     modbus_baudrate = fields.Integer(

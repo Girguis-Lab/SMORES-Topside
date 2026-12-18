@@ -43,11 +43,12 @@ class Config(BaseModel):
         ),
     )
     sample_interval_seconds: float = Field(
-        default=60.0,
+        default=600.0,
         gt=0,
         description=(
-            "Interval between DB-writing polls (drift-corrected loop in "
-            "sampler.py)."
+            "Interval between DB-writing polls. Samples fall on wall-clock "
+            "multiples of this many seconds (UTC), e.g. 600 -> :00, :10, "
+            ":20 ... past the hour (sampler.py)."
         ),
     )
 

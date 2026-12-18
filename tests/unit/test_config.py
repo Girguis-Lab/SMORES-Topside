@@ -22,7 +22,7 @@ class TestConfigSchema:
         assert config.serial_port_devices == []
         assert config.sensor_mapping == {}
         assert config.scan_on_startup is True
-        assert config.sample_interval_seconds == 60.0
+        assert config.sample_interval_seconds == 600.0
         assert config.api_port == 8080
         assert config.log_level == "INFO"
 

@@ -16,9 +16,10 @@ src/                             Python package (root), imported as top-level mo
                                   codes (§5), MODBUS_MIN/MAX_UNIT_ADDRESS, exception
                                   classes: SensorTimeoutError, SensorReadError,
                                   BusScanError, ConfigValidationError
-  sampler.py                     Periodic sampling task: drift-corrected asyncio.sleep
+  sampler.py                     Periodic sampling task: wall-clock-aligned asyncio.sleep
                                   loop that calls hardware.manager.query_all_sensors()
-                                  and db.database.insert_reading() on config.sample_interval_seconds
+                                  and db.database.insert_reading() on wall-clock-aligned ticks of
+                                  config.sample_interval_seconds
 
   config/
     __init__.py
@@ -150,7 +151,7 @@ Rationale for a few naming choices:
 | aiohttp-apigami         | `api/app.py`, `api/routes.py`                 | `@docs`/`@request_schema`/`@response_schema` decorators, Swagger UI at `/api/docs` (maintained `aiohttp-apispec` fork, py3.13-compatible) |
 | marshmallow             | `api/schemas.py`                              | Schema classes consumed by aiohttp-apigami (see note below)          |
 | pytest / pytest-asyncio / pytest-aiohttp | `tests/`                    | Async test runner, `aiohttp_client` fixture for integration tests    |
-| freezegun               | (unused)                    | Listed in `AGENTS.md`'s recommended libraries and `Pipfile`, but the drift-corrected loops in `sampler.py`/`db/retention.py` schedule against `asyncio`'s monotonic loop clock (`loop.time()`), which freezegun does not intercept. Step 8's timing tests instead use short *real* intervals (tens of milliseconds) with a bounded `asyncio.sleep` + cancel, which exercises the actual scheduling code path. |
+| freezegun               | (unused)                    | Listed in `AGENTS.md`'s recommended libraries and `Pipfile`, but the loops in `sampler.py`/`db/retention.py` schedule against the clock via `asyncio.sleep` (`sampler.py` re-reads `time.time()` in short sleep chunks), and the sleeps themselves are not frozen by freezegun. Step 8's timing tests instead use short *real* intervals (tens of milliseconds) with a bounded `asyncio.sleep` + cancel, which exercises the actual scheduling code path. |
 
 **Two schema systems, deliberately:** `config/schema.py` and
 `models/readings.py` use **pydantic**, the single source of truth for
@@ -181,7 +182,7 @@ back up with the new config).
 | `serial_port_devices`                      | `list[str]`             | `[]`                 | Stable device identifiers for RS485 to usb serial adapters, e.g. `/dev/serial/by-id/usb-FTDI_...-port0` |
 | `sensor_mapping`                  | `dict[str, list[int]]`  | `{}`                 | converter device path → list of Modbus addresses present on it. Populated by startup scan or `GET /api/scan`; used directly (no scan) when `scan_on_startup` is false |
 | `scan_on_startup`                 | `bool`                  | `true`               | If false, trust `sensor_mapping` as-is and skip the startup bus scan   |
-| `sample_interval_seconds`         | `float`                 | `60.0`               | Interval between DB-writing polls (drift-corrected loop in `sampler.py`) |
+| `sample_interval_seconds`         | `float`                 | `600.0`              | Interval between DB-writing polls; samples fall on wall-clock multiples of it in UTC (600 → :00, :10, :20 … past the hour), see `sampler.py` |
 | `modbus_baudrate`                 | `int`                   | `19200`              | Serial params match RDO Blue factory defaults (per vendor doc)        |
 | `modbus_parity`                   | `"N"\|"E"\|"O"`         | `"E"`                | ″                                                                      |
 | `modbus_stopbits`                 | `int`                   | `1`                  | ″                                                                      |
@@ -226,7 +227,7 @@ Example `config.json`:
     "/dev/serial/by-id/usb-FTDI_USB-RS485_Cable-if01-port0": [4, 5]
   },
   "scan_on_startup": true,
-  "sample_interval_seconds": 60.0,
+  "sample_interval_seconds": 600.0,
   "modbus_baudrate": 19200,
   "modbus_parity": "E",
   "modbus_stopbits": 1,
