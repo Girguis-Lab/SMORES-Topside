@@ -17,7 +17,12 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from constants import UNREADABLE_VALUE, SensorReadError, SensorTimeoutError
+from constants import (
+    SENSOR_READ_ERROR_STATUS_CODE,
+    UNREADABLE_VALUE,
+    SensorReadError,
+    SensorTimeoutError,
+)
 from hardware.rdo_blue import BlueRDOSensor
 from hardware.rdo_blue_constants import (
     DATA_QUALITY_ERROR_READING_PARAMETER,
@@ -51,6 +56,8 @@ class FakeModbusBus:
         self.registers: dict[int, int] = {}
         self.calls: list[tuple[int, int, int]] = []
         self.timeout_addresses: set[int] = set()
+        self.error_addresses: set[int] = set()
+        """Addresses that answer with a Modbus exception (SensorReadError)."""
         self.sessions: list[int] = []
         self.in_session = False
         self.session_entry_delay_seconds = 0.0
@@ -96,6 +103,8 @@ class FakeModbusBus:
             await asyncio.sleep(self.read_delay_seconds)
         if address in self.timeout_addresses:
             raise SensorTimeoutError(f"simulated timeout at {address}")
+        if address in self.error_addresses:
+            raise SensorReadError(f"simulated Modbus exception at {address}")
         return [self.registers.get(address + i, 0) for i in range(count)]
 
 
@@ -202,9 +211,25 @@ async def test_read_all_reflects_a_single_parameter_error_without_raising(
 
     reading = await sensor.read_all()
 
-    assert reading.do_percent_saturation == UNREADABLE_VALUE
+    # A bad Data Quality ID (e.g. an expired cap) still logs the measured
+    # value; the problem is reported through status_code/status_text.
+    assert reading.do_percent_saturation == pytest.approx(98.2)
     assert reading.temperature_c == pytest.approx(20.5)
     assert reading.status_code == DATA_QUALITY_RDO_CAP_EXPIRED
+    assert "DO Percent Saturation" in reading.status_text
+
+
+async def test_read_all_marks_a_modbus_error_parameter_unreadable_without_raising(
+    sensor: BlueRDOSensor, bus: FakeModbusBus
+) -> None:
+    bus.error_addresses.add(DO_PERCENT_SATURATION_PARAMETER_REGISTER)
+
+    reading = await sensor.read_all()
+
+    # A Modbus error returns no value at all, so that field is UNREADABLE_VALUE.
+    assert reading.do_percent_saturation == UNREADABLE_VALUE
+    assert reading.temperature_c == pytest.approx(20.5)
+    assert reading.status_code == SENSOR_READ_ERROR_STATUS_CODE
     assert "DO Percent Saturation" in reading.status_text
 
 

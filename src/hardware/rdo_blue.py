@@ -248,6 +248,7 @@ class BlueRDOSensor(BlueRDOInterface):
                     worst_code = PARAMETER_TIMEOUT_STATUS_CODE
                 continue
             except SensorReadError as exc:
+                values[field] = UNREADABLE_VALUE
                 # The bus's message names the port, address and register; that
                 # detail goes to the log, while status_text (a DB column and CSV
                 # field) stays short.

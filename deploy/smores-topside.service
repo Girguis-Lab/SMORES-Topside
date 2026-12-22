@@ -16,10 +16,11 @@
 # re-point ExecStart at the output of `pipenv --venv`.
 
 [Unit]
-Description=SMORES-Topside dissolved oxygen sensor array backend
+Description=SMORES-Topside dissolved oxygen sensor array backend.
 Documentation=file:///home/pi/SMORES-Topside/README.md
 After=network-online.target wittypi.service
 Wants=network-online.target
+# Note that wittypi.service is not required and this service will start normally without it.
 
 # No start rate limit: this is an unattended field instrument, and
 # `PUT /api/config` restarts the process on purpose. The default limit
