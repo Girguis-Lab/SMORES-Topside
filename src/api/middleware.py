@@ -10,6 +10,8 @@ from typing import Final
 from aiohttp import web
 from aiohttp.typedefs import Handler, Middleware
 
+from network_activity import ApiActivityTracker
+
 logger = logging.getLogger(__name__)
 
 RouteTimeoutAttr = "smores_timeout_seconds"
@@ -127,7 +129,24 @@ def create_concurrency_limit_middleware(max_concurrent_clients: int) -> Middlewa
     return concurrency_limit_middleware
 
 
+def create_activity_middleware(tracker: ApiActivityTracker) -> Middleware:
+    """Build a `@web.middleware` that reports every request to `tracker`, so
+    `starlink.StarlinkController` keeps the Starlink on while the API is in
+    use. Installed outermost, so even requests rejected with 503 count."""
+
+    @web.middleware
+    async def activity_middleware(request: web.Request, handler: Handler) -> web.StreamResponse:
+        tracker.request_started()
+        try:
+            return await handler(request)
+        finally:
+            tracker.request_finished()
+
+    return activity_middleware
+
+
 __all__ = [
+    "create_activity_middleware",
     "create_concurrency_limit_middleware",
     "create_timeout_middleware",
     "with_timeout",

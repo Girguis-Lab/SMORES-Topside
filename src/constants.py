@@ -49,6 +49,17 @@ boot (~40 s), the shutdown lead (up to 80 s), the halt (~20 s) and the minimum
 off time (90 s). `config.sample_interval_seconds` must cover both."""
 
 
+STARLINK_EXTENSION_SECONDS: Final[int] = 300
+"""How long `starlink.StarlinkController` keeps the Starlink on past the end of
+an on-window in which network activity was seen; repeated until a whole
+extension passes with none."""
+
+STARLINK_DEFAULT_GPIO_PIN: Final[int] = 19
+"""BCM GPIO number driving the Starlink power MOSFET's gate (physical pin 35);
+high powers the Starlink. Must not be the Witty Pi's HALT_PIN (GPIO 4 by
+default) -- see `starlink.open_switch`."""
+
+
 class SensorTimeoutError(Exception):
     """A sensor read or scan probe exceeded its configured timeout.
 
@@ -83,6 +94,15 @@ class ConfigValidationError(Exception):
 
     Raised by `config.loader.load_config`/`save_config`, wrapping the
     underlying `json.JSONDecodeError`/pydantic `ValidationError`.
+    """
+
+
+class StarlinkSwitchError(Exception):
+    """The Starlink power pin could not be set.
+
+    Raised by `starlink.PinctrlStarlinkSwitch` when `pinctrl` is missing,
+    exits non-zero or times out; caught by `starlink.StarlinkController`,
+    which logs it and retries at the next scheduled switch.
     """
 
 

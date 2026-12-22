@@ -3,6 +3,7 @@ sensors, real SQLite DB) followed by a `MockWittyPi` standing in for the
 hardware, covering the sequence, the PAUSE/keyboard holds, and failure handling."""
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,43 @@ async def test_one_wake_samples_once_then_stores_wake_before_shutdown(
     (_, wake), (_, shutdown) = witty.calls
     assert wake.timestamp() % 600 == 0
     assert wake > shutdown
+
+
+async def test_reports_the_shutdown_time_so_the_starlink_switches_off_with_the_pi(
+    cycle_config: Config, sensor_manager: SensorManager, database: Database, data_dir: Path
+) -> None:
+    witty = MockWittyPi()
+    reported: list[datetime] = []
+
+    await asyncio.wait_for(
+        power_cycle.run_once(
+            cycle_config, sensor_manager, database, data_dir, _ready(), witty, reported.append
+        ),
+        timeout=5,
+    )
+
+    assert reported == [witty.calls[1][1]]  # the shutdown time stored on the Witty Pi
+
+
+async def test_no_shutdown_is_reported_when_the_witty_pi_fails(
+    cycle_config: Config, sensor_manager: SensorManager, database: Database, data_dir: Path
+) -> None:
+    reported: list[datetime] = []
+
+    await asyncio.wait_for(
+        power_cycle.run_once(
+            cycle_config,
+            sensor_manager,
+            database,
+            data_dir,
+            _ready(),
+            MockWittyPi(fail_on="set_shutdown_time"),
+            reported.append,
+        ),
+        timeout=5,
+    )
+
+    assert reported == []
 
 
 async def test_pause_file_holds_the_shutdown_until_removed(

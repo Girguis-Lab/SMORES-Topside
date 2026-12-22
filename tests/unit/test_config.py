@@ -62,6 +62,33 @@ class TestConfigSchema:
                 power_cycle_min_awake_seconds=180.0,
             )
 
+    def test_starlink_defaults_to_always_on_on_pin_19(self) -> None:
+        config = Config()
+        assert config.starlink_enable_power_cycling is False
+        assert config.starlink_minimum_on_duration == 300.0
+        assert config.starlink_off_duration == 900.0
+        assert config.starlink_gpio_pin == 19
+
+    def test_starlink_cycle_must_fit_in_a_day(self) -> None:
+        with pytest.raises(ValidationError, match="at most one day"):
+            Config(
+                starlink_enable_power_cycling=True,
+                starlink_minimum_on_duration=3600.0,
+                starlink_off_duration=86_400.0,
+            )
+        Config(starlink_minimum_on_duration=3600.0, starlink_off_duration=86_400.0)  # disabled
+
+    @pytest.mark.parametrize(
+        "field", ["starlink_minimum_on_duration", "starlink_off_duration"]
+    )
+    def test_starlink_durations_must_be_positive(self, field: str) -> None:
+        with pytest.raises(ValidationError):
+            Config.model_validate({field: 0})
+
+    def test_starlink_gpio_pin_must_be_a_header_gpio(self) -> None:
+        with pytest.raises(ValidationError):
+            Config(starlink_gpio_pin=28)
+
     def test_short_intervals_are_fine_when_power_cycling_is_off(self) -> None:
         assert Config(sample_interval_seconds=0.05).power_cycle_enabled is False
 

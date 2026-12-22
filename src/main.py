@@ -1,9 +1,10 @@
 """Entry point for the SMORES-Topside backend.
 
-Owns the full process lifecycle: load config, initialize the DB, start
-serving HTTP, then bring the sensors up (scan) in the background while the
-periodic sampler and retention tasks run, and block until SIGTERM/SIGINT
-before tearing every subsystem down cleanly. See ARCHITECTURE.md §8.
+Owns the full process lifecycle: load config, switch the Starlink on and
+start its power schedule, initialize the DB, start serving HTTP, then bring
+the sensors up (scan) in the background while the periodic sampler and
+retention tasks run, and block until SIGTERM/SIGINT before tearing every
+subsystem down cleanly. See ARCHITECTURE.md §8.
 """
 
 import asyncio
@@ -22,9 +23,11 @@ from constants import BusScanError, ConfigValidationError
 from db.database import Database
 from db.retention import run_forever as retention_run_forever
 from hardware.manager import SensorManager
+from network_activity import ApiActivityTracker, NetworkActivityMonitor
 from power_cycle import WittyPiShell
 from power_cycle import run_once as power_cycle_run_once
 from sampler import run_forever as sampler_run_forever
+from starlink import StarlinkController, open_switch
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +137,7 @@ async def _shutdown(
     database: Database,
     runner: web.AppRunner | None,
     tasks: Sequence[asyncio.Task[None] | None],
+    starlink: StarlinkController,
 ) -> None:
     """Cancel background tasks and close every subsystem.
 
@@ -160,6 +164,13 @@ async def _shutdown(
     except Exception:
         logger.exception("Error closing database")
 
+    # Last: leaves the Starlink on (unless the Witty Pi is shutting the Pi
+    # down), so remote access survives a restart.
+    try:
+        await starlink.aclose()
+    except Exception:
+        logger.exception("Error closing Starlink power switch")
+
     logger.info("Shutdown complete")
 
 
@@ -175,19 +186,27 @@ async def run() -> None:
 
     database = Database(data_dir / "smores.db")
     manager = SensorManager(config)
+    api_activity = ApiActivityTracker()
+    starlink = StarlinkController(
+        config, open_switch(config), NetworkActivityMonitor(api_activity)
+    )
     runner: web.AppRunner | None = None
     startup_task: asyncio.Task[None] | None = None
     sampler_task: asyncio.Task[None] | None = None
     retention_task: asyncio.Task[None] | None = None
+    starlink_task: asyncio.Task[None] | None = None
 
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
     _install_signal_handlers(loop, shutdown_event)
 
     try:
+        # First, so the Starlink is on (remote access) whatever happens next.
+        starlink_task = asyncio.create_task(starlink.run(), name="starlink")
+
         await database.init_schema()
 
-        app = create_app(config, manager, database, data_dir)
+        app = create_app(config, manager, database, data_dir, api_activity)
         runner = web.AppRunner(app)
         await runner.setup()
         site = web.TCPSite(runner, config.api_host, config.api_port)
@@ -212,6 +231,7 @@ async def run() -> None:
                     data_dir,
                     startup_task,
                     WittyPiShell(config.wittypi_dir),
+                    on_shutdown_scheduled=starlink.schedule_pi_shutdown,
                 ),
                 name="power-cycle",
             )
@@ -234,7 +254,13 @@ async def run() -> None:
         await shutdown_event.wait()
     finally:
         _remove_signal_handlers(loop)
-        await _shutdown(manager, database, runner, (startup_task, sampler_task, retention_task))
+        await _shutdown(
+            manager,
+            database,
+            runner,
+            (startup_task, sampler_task, retention_task, starlink_task),
+            starlink,
+        )
 
 
 def main() -> None:

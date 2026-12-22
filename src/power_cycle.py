@@ -26,6 +26,7 @@ import glob
 import logging
 import math
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -144,6 +145,7 @@ async def run_once(
     data_dir: Path,
     sensors_ready: asyncio.Future[None],
     witty: WittyPiInterface,
+    on_shutdown_scheduled: Callable[[datetime], None] | None = None,
 ) -> None:
     """Run one wake's worth of the duty cycle (see the module docstring).
 
@@ -154,6 +156,10 @@ async def run_once(
     Args:
         sensors_ready: `main.py`'s sensor bring-up task; awaited before sampling.
             It logs its own failures instead of raising.
+        on_shutdown_scheduled: called with the shutdown time (naive local)
+            once both Witty Pi calls succeed; `main.py` passes
+            `starlink.StarlinkController.schedule_pi_shutdown`, so the
+            Starlink switches off with the Pi.
     """
     if config.scan_on_startup:
         logger.warning(
@@ -191,3 +197,5 @@ async def run_once(
         logger.error("Witty Pi scheduling failed, staying awake: %s", exc)
         return
     logger.info("Power cycle: shutdown at %s, next boot at %s", shutdown, wake)
+    if on_shutdown_scheduled is not None:
+        on_shutdown_scheduled(shutdown)

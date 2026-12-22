@@ -10,9 +10,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from constants import MODBUS_MAX_UNIT_ADDRESS, MODBUS_MIN_UNIT_ADDRESS, POWER_CYCLE_OVERHEAD_SECONDS
+from constants import (
+    MODBUS_MAX_UNIT_ADDRESS,
+    MODBUS_MIN_UNIT_ADDRESS,
+    POWER_CYCLE_OVERHEAD_SECONDS,
+    STARLINK_DEFAULT_GPIO_PIN,
+)
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+SECONDS_PER_DAY = 86_400
 
 
 class Config(BaseModel):
@@ -79,6 +85,40 @@ class Config(BaseModel):
     wittypi_dir: str = Field(
         default="/home/pi/wittypi",
         description="Folder holding the Witty Pi software's utilities.sh.",
+    )
+
+    starlink_enable_power_cycling: bool = Field(
+        default=False,
+        description=(
+            "Switch the Starlink off and on in a repeating cycle of "
+            "starlink_minimum_on_duration then starlink_off_duration seconds, "
+            "counted from local midnight (starlink.py). The cycle restarts at "
+            "midnight, so a cycle length that does not divide 24 h makes the "
+            "last cycle of the day shorter. Off: the Starlink stays on."
+        ),
+    )
+    starlink_minimum_on_duration: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "Seconds the Starlink is on at the start of each cycle, and after "
+            "the process starts. Extended 5 min at a time while API requests, "
+            "SSH or mosh sessions are seen."
+        ),
+    )
+    starlink_off_duration: float = Field(
+        default=900.0,
+        gt=0,
+        description="Seconds the Starlink is off in each cycle.",
+    )
+    starlink_gpio_pin: int = Field(
+        default=STARLINK_DEFAULT_GPIO_PIN,
+        ge=0,
+        le=27,
+        description=(
+            "BCM GPIO driving the Starlink power MOSFET gate; high = on. "
+            "19 is physical pin 35. Must not be the Witty Pi's HALT_PIN."
+        ),
     )
 
     modbus_baudrate: int = Field(
@@ -209,6 +249,18 @@ class Config(BaseModel):
             raise ValueError(
                 f"sample_interval_seconds ({self.sample_interval_seconds}) must be at least "
                 f"power_cycle_min_awake_seconds + {POWER_CYCLE_OVERHEAD_SECONDS} = {minimum}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_starlink_cycle(self) -> "Config":
+        if not self.starlink_enable_power_cycling:
+            return self
+        cycle = self.starlink_minimum_on_duration + self.starlink_off_duration
+        if cycle > SECONDS_PER_DAY:
+            raise ValueError(
+                f"starlink_minimum_on_duration + starlink_off_duration ({cycle:g}) must be "
+                f"at most one day ({SECONDS_PER_DAY} s): the cycle restarts at midnight"
             )
         return self
 

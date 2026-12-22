@@ -361,6 +361,75 @@ shutdown has been stored it can't be cancelled by these, so reach the Pi
 during the awake window. If a Pi is ever stuck powered off, press the Witty
 Pi's button to boot it, then pause.
 
+## Starlink power control
+
+The Starlink Mini is powered through a logic-level MOSFET on its supply
+ground. The MOSFET gate is on GPIO 19 (physical pin 35) by default; pin high
+means the Starlink is on. The backend always switches the Starlink **on** at
+startup. By default it then leaves it on. It sets the pin with `pinctrl`,
+which Raspberry Pi OS Bookworm and later include (`sudo apt install
+raspi-utils` if `which pinctrl` finds nothing). Without `pinctrl` the backend
+logs an error and leaves the pin alone. Design details:
+[ARCHITECTURE.md §12](ARCHITECTURE.md#12-starlink-power-control-starlinkpy-network_activitypy).
+
+> **Choosing a pin.** Don't use GPIO 4 (pin 7) if a Witty Pi is installed:
+> its software uses GPIO 4 as `HALT_PIN`, and pulling that pin low tells the
+> Pi to shut down. If the backend finds `HALT_PIN=<starlink_gpio_pin>` in
+> `<wittypi_dir>/utilities.sh`, it refuses to switch the pin and logs an
+> error. Also avoid GPIO 2/3 (I2C, which the Witty Pi uses) and 14/15 (the
+> serial console).
+
+**On during boot.** GPIO 19 is pulled low by default from power-on until the
+backend starts, so the Starlink stays off for the 20-40 s the Pi takes to
+boot. To switch it on at the earliest point, when the firmware starts, add
+this line to `/boot/firmware/config.txt` (`/boot/config.txt` on older
+images) and reboot:
+
+```
+gpio=19=op,dh
+```
+
+To save power, switch the Starlink off and on in cycles:
+
+```json
+{ "starlink_enable_power_cycling": true,
+  "starlink_minimum_on_duration": 300, "starlink_off_duration": 900,
+  "starlink_gpio_pin": 19 }
+```
+
+- Cycles of on + off (here 20 min) start at local midnight: on at 00:00 to
+  00:05, off to 00:20, on at 00:20, and so on. on + off must be at most a
+  day. If it does not divide 24 h, the last cycle of the day is cut short.
+- After the backend starts, the Starlink stays on for at least
+  `starlink_minimum_on_duration`, then follows the cycle.
+- **While someone is using the Pi, it stays on.** If an on-period saw any API
+  request, or any SSH or mosh session from the local network or the tailnet,
+  it is extended by 5 minutes, and again by 5 minutes as long as each
+  extension also sees activity. Checks use `ss` and `who`, which ship with
+  Raspberry Pi OS. mosh is only detected if it is installed from the Debian
+  package (`sudo apt install mosh`), which records sessions in utmp.
+  Tailscale SSH (`tailscale up --ssh`) is not seen; use plain `ssh` on port
+  22 over the tailnet.
+- With [Witty Pi power cycling](#power-cycling-with-a-witty-pi) on, the
+  Starlink switches off when the Pi shuts down, even in the middle of its
+  on-period.
+
+Watch the schedule with `journalctl -u smores-topside -f | grep -i starlink`.
+
+**Failsafe.** If the backend crashes, exits with an error, or cannot start at
+all, the service's `ExecStopPost=` runs
+[deploy/starlink_failsafe.sh](deploy/starlink_failsafe.sh), which switches the
+Starlink on. A normal stop or restart also leaves it on. The one exception is
+a system shutdown, such as a Witty Pi halt, when it stays as the backend left
+it. The script needs `pinctrl`, which Raspberry Pi OS Bookworm and later
+include (`sudo apt install raspi-utils` if it is missing). To test it by
+hand:
+
+```bash
+sudo systemctl stop smores-topside    # failsafe runs: Starlink on
+pinctrl get 19                         # expect: 19: op -- dh | hi
+```
+
 ## Running as a systemd service
 
 For unattended operation, install the unit shipped at
@@ -396,10 +465,15 @@ sudo sed -i "s|^ExecStart=.*|ExecStart=$(pipenv --venv)/bin/python $(pwd)/src/ma
 sudo systemctl daemon-reload && sudo systemctl restart smores-topside
 ```
 
-Opening `/dev/ttyUSB*` requires membership in the `dialout` group. The unit
-sets `SupplementaryGroups=dialout` so this holds regardless, but if you also
-want to run the backend by hand as `pi`, check with `id pi` and add it if
-missing (`sudo usermod -aG dialout pi`, then log out and back in).
+Opening `/dev/ttyUSB*` requires membership in the `dialout` group, and
+switching the Starlink requires the `gpio` group. The unit sets
+`SupplementaryGroups=dialout gpio` so this holds regardless, but if you also
+want to run the backend by hand as `pi`, check with `id pi` and add any that
+are missing (`sudo usermod -aG dialout,gpio pi`, then log out and back in).
+Both groups exist on Raspberry Pi OS. On another image without a `gpio`
+group, the unit fails to start with `216/GROUP`: create the group
+(`sudo groupadd gpio`) and give it `/dev/gpiomem`, or remove `gpio` from the
+unit.
 
 ### First start: point it at your converters
 
@@ -879,6 +953,9 @@ src/                    Application source (Python package, imported as top-leve
   constants.py          UNREADABLE_VALUE + shared exception classes
   sampler.py            Periodic sensor-poll-to-DB task (wall-clock-aligned loop)
   power_cycle.py        Optional Witty Pi duty cycle: sample once per wake, schedule shutdown + wake
+  starlink.py           Starlink power schedule on a GPIO (pinctrl): on at startup, optional
+                        midnight-aligned on/off cycle, extended while the Pi is in use
+  network_activity.py   API request / SSH (ss) / mosh (who) activity detection for starlink.py
   config/
     schema.py           Config pydantic model (typed schema, defaults, validation)
     loader.py           load_config/save_config (atomic write via temp file + os.replace)
@@ -909,7 +986,9 @@ tests/                  Unit and integration tests (mocked sensors + real SQLite
 deploy/
   smores-topside.service  systemd unit (user pi, SMORES_DATA_DIR=/home/pi/SMORES_Data,
                           Restart=always, CAP_NET_BIND_SERVICE so api_port
-                          can be 80)
+                          can be 80, ExecStopPost Starlink failsafe)
+  starlink_failsafe.sh    Switches the Starlink on after the backend exits
+                          (skipped during a system shutdown)
   setup_static_ip.sh      Adds a persistent static IPv4 address to eth0
                           alongside DHCP, so the API is reachable at a known
                           address on a LAN and on a bare cable alike

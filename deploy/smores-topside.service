@@ -34,7 +34,9 @@ User=pi
 Group=pi
 # The RS485-to-USB converters appear as /dev/ttyUSB* (group `dialout`).
 # `pi` is normally already a member; this makes the unit work regardless.
-SupplementaryGroups=dialout
+# `gpio`: /dev/gpiomem, for the Starlink power switch (src/starlink.py and
+# deploy/starlink_failsafe.sh).
+SupplementaryGroups=dialout gpio
 
 WorkingDirectory=/home/pi/SMORES-Topside
 
@@ -47,6 +49,16 @@ Environment=SMORES_DATA_DIR=/home/pi/SMORES_Data
 Environment=PYTHONUNBUFFERED=1
 
 ExecStart=/home/pi/.local/share/virtualenvs/SMORES-Topside-DhRf5Al6/bin/python /home/pi/SMORES-Topside/src/main.py
+
+# Starlink failsafe: after every exit, whether a crash, a non-zero exit, a
+# failure to start at all, or a normal stop or restart, switch the Starlink on
+# so the buoy stays reachable. It is skipped while the system itself is
+# shutting down (a Witty Pi halt), so the Starlink stays off with the Pi.
+# systemd runs ExecStopPost= even when ExecStart= could not be executed. The
+# leading `-` keeps a failure of the script from changing the unit's result.
+# Set Environment=STARLINK_GPIO_PIN=<n> to override the pin it reads from
+# config.json.
+ExecStopPost=-/bin/sh /home/pi/SMORES-Topside/deploy/starlink_failsafe.sh
 
 # `Restart=always`, not `on-failure`: `PUT /api/config` persists the new config
 # and then takes the normal SIGTERM shutdown path, so the process exits 0 and

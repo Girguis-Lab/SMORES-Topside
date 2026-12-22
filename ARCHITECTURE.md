@@ -27,6 +27,15 @@ src/                             Python package (root), imported as top-level mo
                                   WittyPiInterface (abstract) / WittyPiShell (real, bash +
                                   the Witty Pi's utilities.sh) / plan_times()
 
+  starlink.py                    Starlink Mini power schedule (§12): StarlinkController task,
+                                  cycle_window() (midnight-aligned on/off grid),
+                                  StarlinkSwitchInterface (abstract) / PinctrlStarlinkSwitch
+                                  (`pinctrl` subprocess) / NullStarlinkSwitch, open_switch() (refuses the
+                                  Witty Pi's HALT_PIN)
+  network_activity.py            "Is anyone using the Pi?" for §12: ApiActivityTracker (fed by
+                                  api/middleware.py), SSH sessions via `ss`, mosh sessions via
+                                  `who`, NetworkActivityMonitor combining them
+
   config/
     __init__.py
     schema.py                    Pydantic Config model + nested models (§3), defaults
@@ -85,7 +94,8 @@ src/                             Python package (root), imported as top-level mo
                                   (setup_aiohttp_apispec, swagger UI at /api/docs)
     middleware.py                @web.middleware concurrency_limit_middleware
                                   (asyncio.Semaphore(5), 503 + Retry-After when full)
-                                  and timeout_middleware (504 on per-route timeout)
+                                  and timeout_middleware (504 on per-route timeout),
+                                  activity_middleware (counts requests for §12)
     routes.py                    Handlers for all endpoints in §6
     schemas.py                   marshmallow schemas for aiohttp-apigami request/
                                   response docs (see §4 note on two schema systems)
@@ -96,7 +106,10 @@ deploy/
                                   Environment=SMORES_DATA_DIR=/home/pi/SMORES_Data,
                                   Restart=always, StartLimitIntervalSec=0,
                                   AmbientCapabilities=CAP_NET_BIND_SERVICE
-                                  (so api_port 80 works as user pi)
+                                  (so api_port 80 works as user pi),
+                                  ExecStopPost=starlink_failsafe.sh
+  starlink_failsafe.sh           Drives the Starlink GPIO high after the backend exits,
+                                  except during a system shutdown (§12)
 
 documentation/
   RDO-Blue-Manual-Modbus-Interface.md   (existing vendor doc)
@@ -109,6 +122,7 @@ tests/
   mocks/
     __init__.py
     mock_wittypi.py              MockWittyPi(WittyPiInterface): records calls, can fail on demand
+    mock_starlink.py             MockStarlinkSwitch (records switching), FakeSessions, fake_monitor()
     mock_rdo_blue.py             MockBlueRDOSensor(BlueRDOInterface): returns
                                   configurable canned values, can simulate timeouts/
                                   errors per address for negative-path tests
@@ -123,6 +137,8 @@ tests/
     test_retention.py
     test_sampler.py
     test_power_cycle.py
+    test_starlink.py
+    test_network_activity.py
   integration/
     __init__.py
     test_api_sensors_current.py
@@ -130,6 +146,7 @@ tests/
     test_sampler_to_db.py
     test_power_cycle_flow.py
     test_main_lifecycle.py
+    test_api_activity.py
 
 ARCHITECTURE.md                  (this file)
 AGENTS.md / CLAUDE.md            Functional spec (existing)
@@ -160,6 +177,7 @@ Rationale for a few naming choices:
 | aiohttp                 | `api/app.py`, `api/routes.py`, `api/middleware.py`, `main.py` | HTTP server, routing, middleware, `AppRunner` lifecycle   |
 | aiohttp-apigami         | `api/app.py`, `api/routes.py`                 | `@docs`/`@request_schema`/`@response_schema` decorators, Swagger UI at `/api/docs` (maintained `aiohttp-apispec` fork, py3.13-compatible) |
 | marshmallow             | `api/schemas.py`                              | Schema classes consumed by aiohttp-apigami (see note below)          |
+| `pinctrl` (raspi-utils, system tool, not a Python package) | `starlink.py`, `deploy/starlink_failsafe.sh` | Drives the Starlink MOSFET gate (§12). Run as an `asyncio` subprocess. Chosen over gpiozero and libgpiod because it writes the GPIO registers directly and holds nothing open, so the pin keeps its level after the process exits. gpiozero resets pins to inputs at exit, and libgpiod leaves the level undefined once a line is released |
 | pytest / pytest-asyncio / pytest-aiohttp | `tests/`                    | Async test runner, `aiohttp_client` fixture for integration tests    |
 | freezegun               | (unused)                    | Listed in `AGENTS.md`'s recommended libraries and `Pipfile`, but the loops in `sampler.py`/`db/retention.py` schedule against the clock via `asyncio.sleep` (`sampler.py` re-reads `time.time()` in short sleep chunks), and the sleeps themselves are not frozen by freezegun. Step 8's timing tests instead use short *real* intervals (tens of milliseconds) with a bounded `asyncio.sleep` + cancel, which exercises the actual scheduling code path. |
 
@@ -197,6 +215,10 @@ back up with the new config).
 | `power_cycle_min_awake_seconds`   | `float`                 | `180.0`              | Least time the process stays up before it schedules the shutdown — the window to reach the Pi (Tailscale, API) or create the `PAUSE` file |
 | `power_cycle_keyboard_guard`      | `bool`                  | `true`               | Never schedule a shutdown while a keyboard is plugged in (`/dev/input/by-id/*-kbd`) — recovery from a shutdown/boot loop |
 | `wittypi_dir`                     | `str`                   | `"/home/pi/wittypi"` | Folder holding the Witty Pi software's `utilities.sh` |
+| `starlink_enable_power_cycling`   | `bool`                  | `false`              | Switch the Starlink off and on in cycles counted from local midnight (§12). Off: it stays on |
+| `starlink_minimum_on_duration`    | `float`                 | `300.0`              | Seconds on at the start of each cycle and after the process starts; extended 5 min at a time while the Pi is in use |
+| `starlink_off_duration`           | `float`                 | `900.0`              | Seconds off in each cycle. With cycling on, on + off must be at most 86400 |
+| `starlink_gpio_pin`               | `int`                   | `19`                 | BCM GPIO driving the MOSFET gate (19 = physical pin 35); high = on. Refused if it is the Witty Pi's `HALT_PIN` |
 | `modbus_baudrate`                 | `int`                   | `19200`              | Serial params match RDO Blue factory defaults (per vendor doc)        |
 | `modbus_parity`                   | `"N"\|"E"\|"O"`         | `"E"`                | ″                                                                      |
 | `modbus_stopbits`                 | `int`                   | `1`                  | ″                                                                      |
@@ -513,18 +535,20 @@ scans).
 3. Construct `db.database.Database` and `hardware.manager.SensorManager`
    (constructing the manager only builds `ModbusBus` objects; it opens no
    serial ports).
+   Also `starlink.open_switch()` and a `StarlinkController` (§12).
 4. Register the `SIGTERM`/`SIGINT` handlers, which set a shutdown
    `asyncio.Event`.
-5. `database.init_schema()`.
+5. Start the Starlink task (switches it on immediately), then
+   `database.init_schema()`.
 6. Build and start the aiohttp `AppRunner`/`TCPSite`.
 7. Start three `asyncio.Task`s: the sensor bring-up (`manager.start()`,
    then either `scan_all_buses()` + persist, or `save_sensor_mapping()`
    from config), `sampler.run_forever` (or, when `power_cycle_enabled`,
    `power_cycle.run_once`, §11), and `db.retention.run_forever`.
 8. Await the shutdown event; then restore default signal disposition,
-   cancel the three tasks, and `cleanup()`/`aclose()` the runner, manager
-   (closing each `ModbusBus`'s serial connection), and database, in that
-   order — systemd's `Restart=always` handles restart-on-exit for both
+   cancel the four tasks, and `cleanup()`/`aclose()` the runner, manager
+   (closing each `ModbusBus`'s serial connection), and database, then
+   `StarlinkController.aclose()` (leaves it on), in that order — systemd's `Restart=always` handles restart-on-exit for both
    normal SIGTERM/SIGINT and the `PUT /api/config` restart path.
 
 Three ordering choices are load-bearing:
@@ -615,7 +639,17 @@ interval is the intent, not a fixed total count.
   covers the §8 ordering directly: a client polling during the startup scan
   gets 503, the *same* client sees readings once the scan lands, the
   discovered mapping is persisted to `config.json`, and SIGTERM tears
-  everything down without an exception.
+  everything down without an exception. `main.open_switch` is patched to a
+  `MockStarlinkSwitch` there, so no test ever drives a real GPIO.
+- `tests/unit/test_starlink.py` runs `StarlinkController` in real time with
+  sub-second durations: the midnight grid, the startup window, extensions
+  from SSH-style sessions and from API requests, the Witty Pi shutdown
+  overriding everything, `aclose()` leaving it on, and the HALT_PIN guard.
+  `PinctrlStarlinkSwitch` runs against a fake `pinctrl` script (arguments,
+  non-zero exit, missing executable, timeout).
+  `tests/unit/test_network_activity.py` covers `ss`/`who` parsing and the
+  address filter; `tests/integration/test_api_activity.py` checks that real
+  HTTP requests reach the tracker, including 503-rejected ones.
 
 ## 10. Deployment (`deploy/smores-topside.service`)
 
@@ -627,7 +661,8 @@ unit are here.
 | --- | --- | --- |
 | `Type=exec` | | No readiness protocol (no `sd_notify`); `exec` at least makes `systemctl start` fail if the interpreter path is wrong, which `simple` would not. |
 | `User=pi` / `Group=pi` | | Per `AGENTS.md` step 12. The code and the data directory both live under `/home/pi`. |
-| `SupplementaryGroups=dialout` | | `/dev/ttyUSB*` is group `dialout`. `pi` is normally already a member, so this is belt-and-braces for a re-imaged Pi. |
+| `SupplementaryGroups=dialout gpio` | | `/dev/ttyUSB*` is group `dialout`; `/dev/gpiomem` (Starlink switch, §12) is group `gpio`. `pi` is normally already in both, so this is belt-and-braces for a re-imaged Pi. The unit fails to start (216/GROUP) if a group does not exist, as on a non-Raspberry-Pi-OS image. |
+| `ExecStopPost=-/bin/sh .../starlink_failsafe.sh` | | Starlink failsafe (§12): after every exit, including a crash, a non-zero exit, and a failure to exec at all, drive the Starlink pin high, except while the system is shutting down. The `-` keeps a failure of the script from changing the unit's result. |
 | `Environment=SMORES_DATA_DIR=` | `/home/pi/SMORES_Data` | The same path `config.loader.get_data_dir()` would derive from `~`, stated explicitly so the service's data location does not depend on the resolved home directory. `main.py` creates it if absent, so no `StateDirectory=`/`ExecStartPre=mkdir` is needed. |
 | `Environment=PYTHONUNBUFFERED=1` | | Without it, stdout to a pipe (journald) is block-buffered and log lines arrive in 8 KiB batches — useless for watching a scan progress with `journalctl -f`. |
 | `ExecStart=` | `<venv>/bin/python .../src/main.py` | The pipenv virtualenv interpreter directly, not `pipenv run`: no wrapper process between systemd and the signal handlers in §8. The venv directory name is a sha256 digest of the absolute `Pipfile` path, so it is stable across `pipenv install` re-runs but not across moving the repo (README documents re-pointing it via `pipenv --venv`). |
@@ -672,3 +707,77 @@ and **the Witty Pi's own schedule script must be off** — it also writes the
 startup/shutdown times and would overwrite these. The `PAUSE` file only stops a
 cycle *before* the shutdown is stored; after step 5 the halt is already
 scheduled, so create it during the awake window.
+
+## 12. Starlink power control (`starlink.py`, `network_activity.py`)
+
+The Pi and the Starlink Mini share a battery. A logic-level MOSFET switches
+the Starlink's supply ground; its gate is on `starlink_gpio_pin` (BCM 19,
+physical pin 35). Pin high = Starlink on. GPIO 19 is pulled low by default from
+power-on, so the Starlink is off from boot until the backend starts, unless
+`config.txt` has `gpio=19=op,dh` (README).
+
+`StarlinkController.run` is the fourth background task in `main.py` (§8),
+started before anything else:
+
+1. **On at startup**: switched on immediately, and kept on for at least
+   `starlink_minimum_on_duration` from then, whatever the grid says.
+2. **Cycling off (default)**: it simply stays on.
+3. **Cycling on**: cycles of `on + off` seconds start at local midnight
+   (`cycle_window`). The Starlink is on for the first `on` seconds of each
+   cycle and off for the rest. The grid restarts each midnight, so a cycle
+   length that does not divide 24 h makes the day's last cycle shorter.
+   After the startup window, it follows the grid, staying on if the grid
+   says on.
+4. **Activity extension**: at the end of any on-window, if
+   `NetworkActivityMonitor.active_since(window start)` is true, the window is
+   extended by `STARLINK_EXTENSION_SECONDS` (300 s), and again after each
+   extension that also saw activity. When an extension ends inside the grid's
+   next on-phase, the Starlink stays on to that phase's end. An off-period
+   shorter than `MIN_OFF_SECONDS` (60 s) is skipped, since it would only cost
+   a Starlink reboot.
+5. **Witty Pi shutdown wins**: `power_cycle.run_once` calls
+   `schedule_pi_shutdown(shutdown)` once both Witty Pi calls succeed. At that
+   time the Starlink is switched off, even mid-window or mid-extension, and
+   the task ends. Activity does not delay it.
+
+"Activity" (`network_activity.py`) is any of the following:
+
+| Source | How | Counted |
+| --- | --- | --- |
+| API requests | `activity_middleware`, outermost, so 503-rejected requests count too | Any request started in the window, or in flight now, from any address (`tailscale serve` proxies from 127.0.0.1) |
+| SSH | `ss -H -t -n state established '( sport = :22 )'`, peer column | Peers that are loopback, private, link-local, or Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48) |
+| mosh | `who`, records `(<ip> via mosh [<pid>])` | Same address filter. mosh-server rewrites its utmp record to `(mosh [<pid>])` about 30 s after the client goes quiet, so a detached session stops counting |
+
+Sessions are polled every `ACTIVITY_POLL_SECONDS` (30 s) while the Starlink
+is on, so a session that starts and ends inside a window still counts. Both
+tools run as `asyncio` subprocesses with a 5 s timeout. A missing or failing
+tool counts as no sessions and logs a warning. Tailscale SSH (served by
+`tailscaled`, not port 22) is not seen.
+
+**Keeping the pin driven across exits.** `PinctrlStarlinkSwitch` runs
+`pinctrl set <pin> op dh|dl`, with a 5 s timeout, as an `asyncio` subprocess.
+`pinctrl` writes the GPIO registers through `/dev/gpiomem` and holds nothing
+open, so the level outlives both `pinctrl` and this process. A restart
+therefore never leaves the gate undriven, which would cut the Starlink's
+power and reboot it. A failed call raises `StarlinkSwitchError`; the
+controller logs it and tries again at the next scheduled switch.
+`StarlinkController.aclose()` switches the Starlink on before exit, unless a
+Witty Pi shutdown is pending.
+
+**Failsafe.** `deploy/starlink_failsafe.sh` runs as the unit's
+`ExecStopPost=` after every exit. systemd runs it even when `ExecStart=`
+could not be executed, so it covers a crash, a non-zero exit, a bad config,
+and a missing venv. It drives the pin high with `pinctrl` (or `raspi-gpio`),
+which writes the GPIO registers directly, so the level persists after the
+script exits. The only exception is when `systemctl is-system-running` says
+`stopping` (a Witty Pi halt or a reboot): then the pin is left as the backend
+set it. The pin is `$STARLINK_GPIO_PIN`, else `starlink_gpio_pin` from
+`config.json`, else 19.
+
+**HALT_PIN guard.** The Witty Pi software listens for a shutdown request on
+its `HALT_PIN`, which defaults to GPIO 4 (the Starlink default is 19).
+Driving that pin low would make the Witty Pi daemon halt the Pi.
+`open_switch` reads `HALT_PIN` from `<wittypi_dir>/utilities.sh`. If it
+matches `starlink_gpio_pin`, `open_switch` logs an error and uses
+`NullStarlinkSwitch`: the schedule is logged but nothing is switched. A
+missing `pinctrl` (e.g. on a development machine) falls back the same way. The failsafe script has no such guard.

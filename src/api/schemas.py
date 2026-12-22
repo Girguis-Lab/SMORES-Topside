@@ -129,6 +129,20 @@ class ConfigSchema(Schema):
     )
     power_cycle_keyboard_guard = fields.Boolean(load_default=True, dump_default=True)
     wittypi_dir = fields.String(load_default="/home/pi/wittypi", dump_default="/home/pi/wittypi")
+    starlink_enable_power_cycling = fields.Boolean(load_default=False, dump_default=False)
+    starlink_minimum_on_duration = fields.Float(
+        load_default=300.0,
+        dump_default=300.0,
+        validate=validate.Range(min=0, min_inclusive=False),
+    )
+    starlink_off_duration = fields.Float(
+        load_default=900.0,
+        dump_default=900.0,
+        validate=validate.Range(min=0, min_inclusive=False),
+    )
+    starlink_gpio_pin = fields.Integer(
+        load_default=19, dump_default=19, validate=validate.Range(min=0, max=27)
+    )
     modbus_baudrate = fields.Integer(
         load_default=19200,
         dump_default=19200,
