@@ -294,6 +294,15 @@ class DataDeleteQuerySchema(Schema):
     )
 
 
+class PingSchema(Schema):
+    """`GET /api/ping` response."""
+
+    timestamp_utc = fields.Float(
+        required=True,
+        metadata={"description": "The Pi's current time, UTC unix seconds."},
+    )
+
+
 class ErrorSchema(Schema):
     """Structured JSON error body shape for non-2xx responses, e.g.
     `{"error": "...", "detail": "..."}`."""

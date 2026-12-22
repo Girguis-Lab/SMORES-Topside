@@ -499,6 +499,7 @@ at `GET /api/docs`.
 | -------------------------- | ------ | ------------------------ | ------------------------------------ |
 | `/`                        | GET    | `index`                  | `api_request_timeout_seconds`        |
 | `/api/docs`                | GET    | (aiohttp-apigami/swagger, auto-registered) | —            |
+| `/api/ping`                | GET    | `ping`                   | `api_request_timeout_seconds`. Returns `{"timestamp_utc": <unix s>}`; marked `not_activity`, so it never extends the Starlink's on-period (§12) |
 | `/api/sensors/current`     | GET    | `get_current_readings`   | `poll_timeout_seconds` (override)    |
 | `/api/data`                | GET    | `get_data`                | `api_request_timeout_seconds`        |
 | `/api/data/csv`            | GET    | `get_data_csv`            | `api_request_timeout_seconds`        |
@@ -744,7 +745,7 @@ started before anything else:
 
 | Source | How | Counted |
 | --- | --- | --- |
-| API requests | `activity_middleware`, outermost, so 503-rejected requests count too | Any request started in the window, or in flight now, from any address (`tailscale serve` proxies from 127.0.0.1) |
+| API requests | `activity_middleware`, outermost, so 503-rejected requests count too | Any request started in the window, or in flight now, from any address (`tailscale serve` proxies from 127.0.0.1). Routes marked `api.middleware.not_activity` are skipped: only `GET /api/ping`, so connectivity checks don't keep the Starlink on |
 | SSH | `ss -H -t -n state established '( sport = :22 )'`, peer column | Peers that are loopback, private, link-local, or Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48) |
 | mosh | `who`, records `(<ip> via mosh [<pid>])` | Same address filter. mosh-server rewrites its utmp record to `(mosh [<pid>])` about 30 s after the client goes quiet, so a detached session stops counting |
 

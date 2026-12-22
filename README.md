@@ -403,9 +403,10 @@ To save power, switch the Starlink off and on in cycles:
 - After the backend starts, the Starlink stays on for at least
   `starlink_minimum_on_duration`, then follows the cycle.
 - **While someone is using the Pi, it stays on.** If an on-period saw any API
-  request, or any SSH or mosh session from the local network or the tailnet,
-  it is extended by 5 minutes, and again by 5 minutes as long as each
-  extension also sees activity. Checks use `ss` and `who`, which ship with
+  request (except `GET /api/ping`), or any SSH or mosh session from the local
+  network or the tailnet, it is extended by 5 minutes, and again by 5 minutes
+  as long as each extension also sees activity. To check the Pi is reachable
+  without keeping the Starlink on, use `curl http://<pi>:8080/api/ping`. Checks use `ss` and `who`, which ship with
   Raspberry Pi OS. mosh is only detected if it is installed from the Debian
   package (`sudo apt install mosh`), which records sessions in utmp.
   Tailscale SSH (`tailscale up --ssh`) is not seen; use plain `ssh` on port
@@ -801,6 +802,7 @@ page at `http://localhost:8080/` links to the docs.
 | --- | --- |
 | `GET /` | HTML overview page, links to the docs |
 | `GET /api/docs` | Swagger UI |
+| `GET /api/ping` | Connectivity check: returns `{"timestamp_utc": <unix seconds>}`. Doesn't keep the Starlink on |
 | `GET /api/sensors/current` | Fresh poll of every configured sensor; writes no DB row unless `save=true` |
 | `GET /api/data` | Stored readings as JSON; optional `start`/`end` |
 | `GET /api/data/csv` | The same rows, CSV |

@@ -15,6 +15,7 @@ import io
 import logging
 import os
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +24,14 @@ from aiohttp_apigami import docs, querystring_schema, request_schema
 from marshmallow import ValidationError
 from pydantic import ValidationError as PydanticValidationError
 
-from api.middleware import with_timeout
+from api.middleware import not_activity, with_timeout
 from api.schemas import (
     ConfigSchema,
     CurrentReadingsQuerySchema,
     DataDeleteQuerySchema,
     DataRangeQuerySchema,
     ErrorSchema,
+    PingSchema,
     ScanQuerySchema,
     ScanResultSchema,
     SensorReadingSchema,
@@ -61,6 +63,8 @@ timer, and serves them over this HTTP API.</p>
 (add <code>?save=true</code> to also store it)</li>
 <li><a href="/api/data">GET /api/data</a> — stored readings</li>
 <li><a href="/api/config">GET /api/config</a> — current configuration</li>
+<li><a href="/api/ping">GET /api/ping</a> — connectivity check; returns the Pi's
+current time and does not keep the Starlink on</li>
 </ul>
 </body>
 </html>
@@ -230,6 +234,24 @@ async def delete_data(request: web.Request) -> web.Response:
         return _validation_error_response(exc)
     deleted = await database.delete_before(query["cutoff"])
     return web.json_response({"deleted": deleted})
+
+
+@docs(
+    tags=["system"],
+    summary="Connectivity check",
+    description=(
+        "Returns the Pi's current time as a UTC unix timestamp. Unlike every "
+        "other endpoint, calling it does not count as network activity, so it "
+        "never extends the Starlink's on-period: use it to check that the Pi "
+        "is reachable without changing its power schedule."
+    ),
+    responses={200: {"schema": PingSchema, "description": "The Pi's current time."}},
+)
+@not_activity
+async def ping(request: web.Request) -> web.Response:
+    """`GET /api/ping` — the current UTC unix timestamp. Marked `not_activity`,
+    so it never keeps the Starlink on."""
+    return web.json_response(PingSchema().dump({"timestamp_utc": time.time()}))
 
 
 @docs(
@@ -429,6 +451,7 @@ def register_routes(app: web.Application) -> None:
     config: Config = app["config"]
 
     app.router.add_get("/", index)
+    app.router.add_get("/api/ping", ping)
     app.router.add_get(
         "/api/sensors/current",
         with_timeout(config.poll_timeout_seconds)(get_current_readings),

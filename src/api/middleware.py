@@ -18,6 +18,10 @@ RouteTimeoutAttr = "smores_timeout_seconds"
 """Attribute name `with_timeout` sets on a decorated handler function;
 read back by the timeout middleware to find a per-route override."""
 
+NotActivityAttr = "smores_not_activity"
+"""Attribute name `not_activity` sets on a handler function; read back by the
+activity middleware to leave that route's requests uncounted."""
+
 _RETRY_AFTER_SECONDS: Final[int] = 1
 
 type RouteTimeout = float | Callable[[web.Request], float]
@@ -129,13 +133,24 @@ def create_concurrency_limit_middleware(max_concurrent_clients: int) -> Middlewa
     return concurrency_limit_middleware
 
 
+def not_activity(handler: Handler) -> Handler:
+    """Mark a route whose requests must not count as network activity, so
+    calling it never extends the Starlink's on-period (e.g. `GET /api/ping`).
+    Read by `create_activity_middleware`."""
+    setattr(handler, NotActivityAttr, True)
+    return handler
+
+
 def create_activity_middleware(tracker: ApiActivityTracker) -> Middleware:
     """Build a `@web.middleware` that reports every request to `tracker`, so
     `starlink.StarlinkController` keeps the Starlink on while the API is in
-    use. Installed outermost, so even requests rejected with 503 count."""
+    use. Installed outermost, so even requests rejected with 503 count.
+    Requests to routes marked with `not_activity` are not reported."""
 
     @web.middleware
     async def activity_middleware(request: web.Request, handler: Handler) -> web.StreamResponse:
+        if getattr(request.match_info.handler, NotActivityAttr, False):
+            return await handler(request)
         tracker.request_started()
         try:
             return await handler(request)
@@ -149,5 +164,6 @@ __all__ = [
     "create_activity_middleware",
     "create_concurrency_limit_middleware",
     "create_timeout_middleware",
+    "not_activity",
     "with_timeout",
 ]
