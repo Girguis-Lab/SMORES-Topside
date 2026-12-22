@@ -322,6 +322,45 @@ as-is, re-scanning on demand with `GET /api/scan`. The startup log states
 the address count and the worst-case estimate, and warns when that estimate
 exceeds a minute.
 
+## Power cycling with a Witty Pi
+
+Optional, off by default. Instead of sampling in a loop and staying powered,
+the Pi wakes, takes one sample, schedules its own shutdown and its next wake-up
+on a Witty Pi, and powers off until the next `sample_interval_seconds` mark
+(default 600 s: `:00`, `:10`, `:20` ... past the hour, UTC). Design details:
+[ARCHITECTURE.md §11](ARCHITECTURE.md#11-power-cycling-with-a-witty-pi-power_cyclepy).
+
+Before enabling, on the Pi:
+
+- Turn off the Witty Pi's schedule script (`wittyPi.sh` menu 6 / remove
+  `~/wittypi/schedule.wpi`), and make sure `pi` is in group `i2c` (`id pi`).
+- Run a scan once and keep the result: `GET /api/scan`, then set
+  `"scan_on_startup": false`.
+
+Then set, in `~/SMORES_Data/config.json` (or `PUT /api/config`):
+
+```json
+{ "power_cycle_enabled": true, "sample_interval_seconds": 600,
+  "power_cycle_min_awake_seconds": 180, "wittypi_dir": "/home/pi/wittypi" }
+```
+
+`sample_interval_seconds` must be a multiple of 60 and at least
+`power_cycle_min_awake_seconds` + 300. After each wake the Pi stays up for the
+minimum awake time (your window to SSH or use the API), then shuts down.
+
+**Pausing and recovering.** The shutdown is only decided once the awake time is
+over, so inside that window you can stop the cycle:
+
+```bash
+touch ~/SMORES_Data/PAUSE      # stay awake, keep the Pi up for maintenance
+rm ~/SMORES_Data/PAUSE         # resume: the shutdown is scheduled within seconds
+```
+
+A USB keyboard plugged in does the same (`power_cycle_keyboard_guard`). Once a
+shutdown has been stored it can't be cancelled by these, so reach the Pi
+during the awake window. If a Pi is ever stuck powered off, press the Witty
+Pi's button to boot it, then pause.
+
 ## Running as a systemd service
 
 For unattended operation, install the unit shipped at
@@ -838,7 +877,8 @@ pipenv shell
 src/                    Application source (Python package, imported as top-level modules)
   main.py               Entry point: config load, subsystem lifecycle, signal handlers
   constants.py          UNREADABLE_VALUE + shared exception classes
-  sampler.py            Periodic sensor-poll-to-DB task (drift-corrected loop)
+  sampler.py            Periodic sensor-poll-to-DB task (wall-clock-aligned loop)
+  power_cycle.py        Optional Witty Pi duty cycle: sample once per wake, schedule shutdown + wake
   config/
     schema.py           Config pydantic model (typed schema, defaults, validation)
     loader.py           load_config/save_config (atomic write via temp file + os.replace)

@@ -29,10 +29,12 @@ import pytest_asyncio
 
 import hardware.manager as manager_module
 import main
+import power_cycle
 from config.loader import CONFIG_FILENAME
 from config.schema import Config
 from hardware.rdo_blue_interface import BlueRDOInterface
 from tests.mocks.mock_rdo_blue import MockBlueRDOSensor
+from tests.mocks.mock_wittypi import MockWittyPi
 
 CONVERTER = "/dev/fake-lifecycle-converter"
 PRESENT_ADDRESS = 2
@@ -197,3 +199,49 @@ async def test_sigterm_shuts_down_cleanly_while_the_sampler_is_running(
         await running_backend
 
     assert running_backend.done() and running_backend.exception() is None
+
+
+async def test_power_cycle_mode_samples_once_stores_the_wake_and_shutdown_then_sigterm_is_clean(
+    data_dir: Path,
+    lifecycle_port: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = Config(
+        serial_port_devices=[CONVERTER],
+        sensor_mapping={CONVERTER: [PRESENT_ADDRESS]},
+        scan_on_startup=False,
+        power_cycle_enabled=True,
+        power_cycle_min_awake_seconds=0.05,
+        sample_interval_seconds=600.0,
+        api_host="127.0.0.1",
+        api_port=lifecycle_port,
+        disk_check_interval_seconds=60.0,
+    )
+    (data_dir / CONFIG_FILENAME).write_text(json.dumps(config.model_dump(mode="json")))
+    witty = MockWittyPi()
+    monkeypatch.setattr(manager_module, "ModbusBus", SlowFakeBus, raising=True)
+    monkeypatch.setattr(manager_module, "BlueRDOSensor", _mock_sensor, raising=True)
+    monkeypatch.setattr(main, "WittyPiShell", lambda wittypi_dir: witty)
+    monkeypatch.setattr(power_cycle, "_keyboard_present", lambda: False)
+
+    task = asyncio.create_task(main.run(), name="main-run")
+    try:
+        async with asyncio.timeout(5):
+            while len(witty.calls) < 2:
+                await asyncio.sleep(0.02)
+        assert [name for name, _ in witty.calls] == ["set_startup_time", "set_shutdown_time"]
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{lifecycle_port}/api/data") as resp:
+                rows = await resp.json()
+        assert [row["sensor_address"] for row in rows] == [PRESENT_ADDRESS]  # one sample
+
+        os.kill(os.getpid(), signal.SIGTERM)  # what the Witty Pi's halt does via systemd
+        async with asyncio.timeout(5):
+            await task
+        assert task.exception() is None
+    finally:
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

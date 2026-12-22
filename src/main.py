@@ -22,6 +22,8 @@ from constants import BusScanError, ConfigValidationError
 from db.database import Database
 from db.retention import run_forever as retention_run_forever
 from hardware.manager import SensorManager
+from power_cycle import WittyPiShell
+from power_cycle import run_once as power_cycle_run_once
 from sampler import run_forever as sampler_run_forever
 
 logger = logging.getLogger(__name__)
@@ -199,10 +201,25 @@ async def run() -> None:
             _bring_up_sensors(manager, config, data_dir),
             name="sensor-startup",
         )
-        sampler_task = asyncio.create_task(
-            sampler_run_forever(manager, database, config.sample_interval_seconds),
-            name="sampler",
-        )
+        if config.power_cycle_enabled:
+            # One sample per wake, then the Witty Pi is told when to shut the
+            # Pi down and wake it again (power_cycle.py) -- replaces the loop.
+            sampler_task = asyncio.create_task(
+                power_cycle_run_once(
+                    config,
+                    manager,
+                    database,
+                    data_dir,
+                    startup_task,
+                    WittyPiShell(config.wittypi_dir),
+                ),
+                name="power-cycle",
+            )
+        else:
+            sampler_task = asyncio.create_task(
+                sampler_run_forever(manager, database, config.sample_interval_seconds),
+                name="sampler",
+            )
         retention_task = asyncio.create_task(
             retention_run_forever(
                 database,

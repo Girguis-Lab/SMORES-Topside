@@ -18,7 +18,7 @@
 [Unit]
 Description=SMORES-Topside dissolved oxygen sensor array backend
 Documentation=file:///home/pi/SMORES-Topside/README.md
-After=network-online.target
+After=network-online.target wittypi.service
 Wants=network-online.target
 
 # No start rate limit: this is an unattended field instrument, and

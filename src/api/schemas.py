@@ -117,10 +117,18 @@ class ConfigSchema(Schema):
     sensor_mapping = SensorMappingSchema.dict_field(load_default=dict, dump_default=dict)
     scan_on_startup = fields.Boolean(load_default=True, dump_default=True)
     sample_interval_seconds = fields.Float(
-        load_default=60.0,
-        dump_default=60.0,
+        load_default=600.0,
+        dump_default=600.0,
         validate=validate.Range(min=0, min_inclusive=False),
     )
+    power_cycle_enabled = fields.Boolean(load_default=False, dump_default=False)
+    power_cycle_min_awake_seconds = fields.Float(
+        load_default=180.0,
+        dump_default=180.0,
+        validate=validate.Range(min=0, min_inclusive=False),
+    )
+    power_cycle_keyboard_guard = fields.Boolean(load_default=True, dump_default=True)
+    wittypi_dir = fields.String(load_default="/home/pi/wittypi", dump_default="/home/pi/wittypi")
     modbus_baudrate = fields.Integer(
         load_default=19200,
         dump_default=19200,
